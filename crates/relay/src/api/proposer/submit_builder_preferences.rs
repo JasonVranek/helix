@@ -63,7 +63,7 @@ impl<A: Api> ProposerApi<A> {
             &params.proposer_pubkey,
             slot,
         )?;
-        let delegated = verify_request_auth(
+        let (delegated, auth_params) = verify_request_auth(
             &request.auth,
             &proposer_api.relay_config.request_auth_data,
             proposer_api.chain_info.request_auth_domain,
@@ -77,6 +77,7 @@ impl<A: Api> ProposerApi<A> {
             auth_data_len,
             %auth_data,
             delegated,
+            auth_params,
             max_execution_payment = request.preferences.max_execution_payment,
             "validated submitBuilderPreferences request"
         );

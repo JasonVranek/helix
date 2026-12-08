@@ -127,7 +127,7 @@ impl<A: Api> ProposerApi<A> {
             });
         }
         // Last, so a request the checks above refuse never costs a BLS verify
-        let delegated = verify_request_auth(
+        let (delegated, auth_params) = verify_request_auth(
             &auth,
             &proposer_api.relay_config.request_auth_data,
             proposer_api.chain_info.request_auth_domain,
@@ -156,6 +156,7 @@ impl<A: Api> ProposerApi<A> {
             auth_data_len,
             %auth_data,
             delegated,
+            auth_params,
             proposer_pubkey = ?params.proposer_pubkey,
             start_in_ms = (schedule.start - now).as_millis(),
             window_ms = (schedule.end - schedule.start).as_millis(),

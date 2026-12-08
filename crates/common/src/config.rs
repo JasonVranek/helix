@@ -127,12 +127,12 @@ pub struct ClickhouseConfig {
 }
 
 impl RelayConfig {
-    /// Data containing [`REQUEST_AUTH_DELEGATE`] is read as a delegated auth, so an accepted value
-    /// containing it could never match a plain one.
+    /// Data containing `?` is read as a delegated auth whose accepted value ends at the `?`, so an
+    /// accepted value containing one could never match.
     pub fn validate_request_auth_data(&self) -> eyre::Result<()> {
         ensure!(
-            !self.request_auth_data.iter().any(|data| data.contains(REQUEST_AUTH_DELEGATE)),
-            "request_auth_data entries must not contain '{REQUEST_AUTH_DELEGATE}'"
+            !self.request_auth_data.iter().any(|data| data.contains('?')),
+            "request_auth_data entries must not contain '?'"
         );
         Ok(())
     }
@@ -958,11 +958,11 @@ mod tests {
     }
 
     #[test]
-    fn request_auth_data_cannot_contain_the_delegation_marker() {
+    fn request_auth_data_cannot_contain_a_question_mark() {
         let mut config = RelayConfig::empty_for_test();
         for (data, valid) in [
             (&["relay.example.com"][..], true),
-            (&["relay.example.com", "relay.example.com?delegate=x"], false),
+            (&["relay.example.com", "relay.example.com?"], false),
         ] {
             config.request_auth_data = data.iter().map(|d| d.to_string()).collect();
             assert_eq!(config.validate_request_auth_data().is_ok(), valid, "{data:?}");

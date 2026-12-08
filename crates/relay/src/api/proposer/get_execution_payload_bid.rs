@@ -66,7 +66,7 @@ impl<A: Api> ProposerApi<A> {
                 request_slot: params.slot,
             });
         }
-        let delegated = verify_request_auth(
+        let (delegated, auth_params) = verify_request_auth(
             &signed_request_auth,
             &proposer_api.relay_config.request_auth_data,
             proposer_api.chain_info.request_auth_domain,
@@ -89,6 +89,7 @@ impl<A: Api> ProposerApi<A> {
             auth_data_len,
             %auth_data,
             delegated,
+            auth_params,
             parent_hash = ?params.parent_hash,
             parent_root = ?params.parent_root,
             proposer_pubkey = ?params.proposer_pubkey,
