@@ -31,8 +31,8 @@ use helix_tcp_types::merging::{
     relay_to_builder::{MergeableBlockV1, SlotStartV1},
 };
 use helix_types::{
-    BidTrace, BlobVerifier, BlobWithMetadata, BlobsBundle, BlsPublicKeyBytes, HydrationCache,
-    SignedBidSubmission, Submission, payload_to_v3,
+    BidTrace, BlobVerifier, BlobWithMetadata, BlobsBundle, BlockMergingDataV2, BlsPublicKeyBytes,
+    HydrationCache, SignedBidSubmission, Submission, payload_to_v3,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use ssz::Decode;
@@ -42,8 +42,8 @@ use uuid::Uuid;
 use crate::{
     HelixSpine, SubmissionDataWithSpan,
     block_merging::{
-        append_frame, appended_tx_hashes, calculate_versioned_hash, merged_block_to_response,
-        observe_pipe, order_ref_hash, order_to_ref,
+        ProposerContribution, append_frame, appended_tx_hashes, calculate_versioned_hash,
+        merged_block_to_response, observe_pipe, order_ref_hash, order_to_ref,
         unbundling::{OrderTxs, find_unbundled_txs},
     },
     housekeeper::SlotUpdate,
@@ -116,11 +116,14 @@ struct SlotState {
     order_txs: Vec<OrderTxs>,
     tx_builders: FxHashMap<B256, Vec<BlsPublicKeyBytes>>,
     bad_blob_builders: FxHashSet<BlsPublicKeyBytes>,
+    /// Proposers' own blocks forwarded this slot, replayed by index
+    contributions: Vec<Arc<ProposerContribution>>,
 }
 
 #[derive(Clone, Copy)]
 enum ReplayEvent {
     Forward(usize),
+    Contribution(usize),
 }
 
 /// Per-slot counters, logged and reset on slot transition.
@@ -188,6 +191,9 @@ pub struct BlockMergingTile {
     slot_events: Arc<SharedVector<SlotUpdate>>,
     merged_blocks: Arc<SharedVector<BlockMergeResponse>>,
     block_merging_enabled: Arc<AtomicBool>,
+    /// Proposers' own blocks from the preference data route, held until their slot starts
+    contribution_rx: Option<crossbeam_channel::Receiver<Arc<ProposerContribution>>>,
+    pending_contributions: Vec<Arc<ProposerContribution>>,
 
     // Buffered during `poll_with` (the connector is exclusively borrowed
     // there), drained right after.
@@ -221,6 +227,7 @@ impl Tile<HelixSpine> for BlockMergingTile {
         adapter.consume(|msg: DecodedSubmission, _| {
             self.forward_decoded(msg.decoded_submission_id, None)
         });
+        self.take_contributions();
     }
 
     fn try_init(&mut self, _adapter: &mut flux::spine::SpineAdapter<HelixSpine>) -> bool {
@@ -455,6 +462,8 @@ impl BlockMergingTile {
             slot_events,
             merged_blocks,
             block_merging_enabled,
+            contribution_rx: None,
+            pending_contributions: Vec::new(),
             to_disconnect: Vec::new(),
             to_register: Vec::new(),
             handshaken: Vec::new(),
@@ -465,6 +474,56 @@ impl BlockMergingTile {
             unbundled_scratch_bundled: Vec::new(),
             unbundled_scratch_covered: Vec::new(),
         }
+    }
+
+    /// Takes proposers' own blocks from the preference data route
+    pub fn with_contributions(
+        mut self,
+        rx: crossbeam_channel::Receiver<Arc<ProposerContribution>>,
+    ) -> Self {
+        self.contribution_rx = Some(rx);
+        self
+    }
+
+    /// Forwards each held contribution once its slot has started; drops those for past slots
+    fn take_contributions(&mut self) {
+        if let Some(rx) = &self.contribution_rx {
+            self.pending_contributions.extend(rx.try_iter());
+        }
+        if self.pending_contributions.is_empty() || self.slot.slot_start.is_none() {
+            return;
+        }
+        let bid_slot = self.slot.bid_slot;
+        let (now, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_contributions)
+            .into_iter()
+            .filter(|c| c.slot >= bid_slot)
+            .partition(|c| c.slot == bid_slot);
+        self.pending_contributions = later;
+        for contribution in now {
+            let ix = self.slot.contributions.len();
+            info!(
+                slot = bid_slot,
+                block_hash = %contribution.submission.block_hash(),
+                txs = contribution.tx_hashes.len(),
+                connected = self.conn.active,
+                "forwarding a proposer's own block to the merging builder"
+            );
+            self.slot.contributions.push(contribution);
+            self.forward_contribution(ix, None);
+        }
+    }
+
+    fn forward_contribution(&mut self, ix: usize, only: Option<Token>) {
+        let Some(contribution) = self.slot.contributions.get(ix).cloned() else { return };
+        let received_ns = contribution.received_ns;
+        self.forward_block(
+            &contribution.submission,
+            &contribution.merging,
+            received_ns,
+            received_ns,
+            only,
+            ReplayEvent::Contribution(ix),
+        );
     }
 
     fn send_registration(&mut self, token: Token) {
@@ -495,6 +554,7 @@ impl BlockMergingTile {
                     ReplayEvent::Forward(decoded_submission_id) => {
                         self.forward_decoded(decoded_submission_id, Some(token))
                     }
+                    ReplayEvent::Contribution(ix) => self.forward_contribution(ix, Some(token)),
                 }
             }
         }
@@ -838,7 +898,8 @@ impl BlockMergingTile {
         if is_replay {
             self.stats.replayed += 1;
         }
-        let Some(data) = self.decoded.get(decoded_submission_id) else { return };
+        let decoded = self.decoded.clone();
+        let Some(data) = decoded.get(decoded_submission_id) else { return };
         let sub = &data.submission_data;
         let read_ns = sub.trace.read_body_ns.0.max(sub.trace.receive_ns.0);
         let decoded_ns = sub.trace.decoded_ns.0;
@@ -896,6 +957,27 @@ impl BlockMergingTile {
                 }
             }
         };
+        self.forward_block(
+            signed,
+            merging,
+            read_ns,
+            decoded_ns,
+            only,
+            ReplayEvent::Forward(decoded_submission_id),
+        );
+    }
+
+    /// Frames one mergeable block for the builder connection (all of it, or `only` on replay)
+    fn forward_block(
+        &mut self,
+        signed: &SignedBidSubmission,
+        merging: &BlockMergingDataV2,
+        read_ns: u64,
+        decoded_ns: u64,
+        only: Option<Token>,
+        replay: ReplayEvent,
+    ) {
+        let is_replay = only.is_some();
         let (message, execution_payload, bundle): (&BidTrace, _, Arc<BlobsBundle>) = match signed {
             SignedBidSubmission::Gloas(signed) => {
                 (signed.bid_trace(), signed.payload_v3(), Arc::new(signed.bundle()))
@@ -1011,7 +1093,7 @@ impl BlockMergingTile {
             if msg.allow_appending {
                 self.slot.appendable.insert(block_hash);
             }
-            self.slot.replay_log.push(ReplayEvent::Forward(decoded_submission_id));
+            self.slot.replay_log.push(replay);
         }
 
         let Some(token) = self.token else { return };
@@ -1257,6 +1339,35 @@ mod tests {
 
         assert!(tile.slot.appendable.contains(&block_hash));
         assert_eq!(tile.slot.replay_log.len(), 1);
+    }
+
+    /// A proposer's own block waits for its slot to start, is framed and kept for replay once it
+    /// has, and is dropped once its slot has passed
+    #[test]
+    fn contributions_wait_for_their_slot() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let mut tile = test_tile(true).with_contributions(rx);
+        for slot in [6, 7, 8] {
+            tx.send(Arc::new(crate::block_merging::contribution::test_contribution(slot))).unwrap();
+        }
+        let slots =
+            |held: &[Arc<ProposerContribution>]| held.iter().map(|c| c.slot).collect::<Vec<_>>();
+
+        tile.take_contributions();
+        assert_eq!(slots(&tile.pending_contributions), [6, 7, 8]);
+
+        tile.slot.bid_slot = 7;
+        tile.slot.slot_start = Some(SlotStartV1 {
+            slot: 7,
+            parent_hash: B256::ZERO,
+            proposer_fee_recipient: Address::ZERO,
+            parent_beacon_block_root: B256::ZERO,
+            apply_blacklist: false,
+        });
+        tile.take_contributions();
+        assert_eq!(slots(&tile.slot.contributions), [7]);
+        assert!(matches!(tile.slot.replay_log[..], [ReplayEvent::Contribution(0)]));
+        assert_eq!(slots(&tile.pending_contributions), [8]);
     }
 
     fn reject(slot: u64, code: RejectCode) -> RejectV1 {

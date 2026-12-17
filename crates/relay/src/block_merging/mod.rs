@@ -3,6 +3,7 @@
 //! decoded submissions carrying merging data and streams merged blocks back
 //! into the auction.
 
+pub(crate) mod contribution;
 mod tile;
 mod unbundling;
 
@@ -11,6 +12,7 @@ use std::sync::Arc;
 use alloy_consensus::{Bytes48, Transaction as _, TxEnvelope};
 use alloy_primitives::{Address, B256};
 use alloy_rlp::Decodable;
+pub use contribution::ProposerContribution;
 use helix_common::metrics::MERGE_PIPE;
 use helix_tcp_types::merging::{
     MergingFrameHeader, MergingMsgId,

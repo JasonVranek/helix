@@ -52,6 +52,18 @@ pub(crate) fn validate_gloas_payload(
     trace: &BidTrace,
     payload: &[u8],
 ) -> Result<(), BlockValidationError> {
+    check_trace_against_payload(trace, payload)?;
+    if trace.value.is_zero() {
+        return Err(BlockValidationError::ZeroValueBlock);
+    }
+    Ok(())
+}
+
+/// The fields the trace repeats from the payload must match it
+fn check_trace_against_payload(
+    trace: &BidTrace,
+    payload: &[u8],
+) -> Result<(), BlockValidationError> {
     let parent_hash = B256::from(*ExecutionPayloadView::parent_hash(payload));
     let block_hash = B256::from(*ExecutionPayloadView::block_hash(payload));
     if trace.parent_hash != parent_hash {
@@ -83,9 +95,6 @@ pub(crate) fn validate_gloas_payload(
             got: ExecutionPayloadView::slot_number(payload),
             expected: trace.slot,
         });
-    }
-    if trace.value.is_zero() {
-        return Err(BlockValidationError::ZeroValueBlock);
     }
     Ok(())
 }
@@ -206,6 +215,12 @@ impl GloasBidSubmission {
 
     pub fn validate(&self) -> Result<(), BlockValidationError> {
         validate_gloas_payload(&self.message.trace, self.execution_payload())
+    }
+
+    /// The trace against the payload, whatever the value: a proposer's own block
+    /// offered for merging carries value 0
+    pub fn check_trace(&self) -> Result<(), BlockValidationError> {
+        check_trace_against_payload(&self.message.trace, self.execution_payload())
     }
 
     pub fn prev_randao(&self) -> &B256 {

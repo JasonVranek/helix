@@ -18,7 +18,7 @@ use crate::api::{Api, proposer::error::ProposerApiError};
 /// fresh key and store entries for any (pubkey, slot); with it the store holds at most one
 /// entry per slot of the duty lookahead. The fork comes from the relay's own spec, not the
 /// client's `Eth-Consensus-Version` header.
-fn check_scheduled_proposer(
+pub(super) fn check_scheduled_proposer(
     chain_info: &ChainInfo,
     scheduled: Option<BlsPublicKeyBytes>,
     head_slot: Slot,
@@ -63,7 +63,7 @@ impl<A: Api> ProposerApi<A> {
             &params.proposer_pubkey,
             slot,
         )?;
-        let (delegated, auth_params) = verify_request_auth(
+        let (delegate, auth_params) = verify_request_auth(
             &request.auth,
             &proposer_api.relay_config.request_auth_data,
             proposer_api.chain_info.request_auth_domain,
@@ -76,7 +76,7 @@ impl<A: Api> ProposerApi<A> {
             slot = auth_slot,
             auth_data_len,
             %auth_data,
-            delegated,
+            delegated = delegate.is_some(),
             auth_params,
             max_execution_payment = request.preferences.max_execution_payment,
             "validated submitBuilderPreferences request"

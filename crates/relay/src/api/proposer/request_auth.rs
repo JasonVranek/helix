@@ -9,21 +9,23 @@
 //! auth is good at the one relay it names.
 
 use alloy_primitives::{B256, hex};
-use helix_types::{BuilderRequestAuth, G1Point, SigError, SignedBuilderRequestAuth, gloas};
+use helix_types::{
+    BlsPublicKeyBytes, BuilderRequestAuth, G1Point, SigError, SignedBuilderRequestAuth, gloas,
+};
 
 use super::error::ProposerApiError;
 
 /// `delegate=0x<pubkey>&signature=0x<signature>`, the last two params of a delegated auth
 const DELEGATION_LEN: usize = "delegate=0x".len() + 2 * 48 + "&signature=0x".len() + 2 * 96;
 
-/// Verifies `auth`, delegated or plain. Returns whether it was delegated, and its params before
-/// any delegation, empty if there are none. The caller has checked its slot.
+/// Verifies `auth`, delegated or plain. Returns the delegate key if it was delegated, and its
+/// params before any delegation, empty if there are none. The caller has checked its slot.
 pub(super) fn verify_request_auth<'a>(
     auth: &'a SignedBuilderRequestAuth,
     accepted_data: &[String],
     domain: B256,
     proposer_key: impl FnOnce() -> Result<G1Point, SigError>,
-) -> Result<(bool, &'a str), ProposerApiError> {
+) -> Result<(Option<BlsPublicKeyBytes>, &'a str), ProposerApiError> {
     let invalid = ProposerApiError::InvalidDelegatedRequestAuth;
     let data = &auth.message.data[..];
     let (accepted, params, delegation) = match data.iter().position(|b| *b == b'?') {
@@ -80,7 +82,7 @@ pub(super) fn verify_request_auth<'a>(
         proposer_key()
             .and_then(|key| auth.verify_signature(&key, domain))
             .map_err(|_| ProposerApiError::InvalidRequestAuthSignature)?;
-        return Ok((false, params));
+        return Ok((None, params));
     };
     if accepted_data.is_empty() {
         return Err(invalid("delegated auths are not accepted by this builder"));
@@ -112,7 +114,7 @@ pub(super) fn verify_request_auth<'a>(
         .map_err(|_| ProposerApiError::InvalidRequestAuthSignature)?;
     auth.verify_signature(&delegate_key, domain)
         .map_err(|_| ProposerApiError::InvalidDelegatedRequestAuthSignature)?;
-    Ok((true, params))
+    Ok((Some(BlsPublicKeyBytes::from(delegate)), params))
 }
 
 #[cfg(test)]
@@ -169,13 +171,15 @@ mod tests {
     fn verify_with<'a>(
         auth: &'a SignedBuilderRequestAuth,
         accepted: &[&str],
-    ) -> Result<(bool, &'a str), ProposerApiError> {
+    ) -> Result<(Option<BlsPublicKeyBytes>, &'a str), ProposerApiError> {
         let accepted: Vec<String> = accepted.iter().map(|data| data.to_string()).collect();
         let proposer_key = || gloas::decode_pubkey(pubkey(&PROPOSER_SECRET).as_slice());
         verify_request_auth(auth, &accepted, hoodi_domain(), proposer_key)
     }
 
-    fn verify(auth: &SignedBuilderRequestAuth) -> Result<(bool, &str), ProposerApiError> {
+    fn verify(
+        auth: &SignedBuilderRequestAuth,
+    ) -> Result<(Option<BlsPublicKeyBytes>, &str), ProposerApiError> {
         verify_with(auth, &[EXPECTED_DATA])
     }
 
@@ -186,11 +190,11 @@ mod tests {
         assert_eq!(pubkey(&DELEGATE_SECRET).to_string(), DELEGATE_PUBKEY);
         assert_eq!(proposer_auth.signature.to_string(), VALIDATOR_AUTH_SIGNATURE);
         assert_eq!(hex::encode(ssz::Encode::as_ssz_bytes(&auth)), DELEGATED_AUTH);
-        assert_eq!(verify(&auth).unwrap(), (true, ""));
+        assert_eq!(verify(&auth).unwrap(), (Some(pubkey(&DELEGATE_SECRET)), ""));
 
         let (_, auth) = delegated(&format!("{EXPECTED_DATA}?{PARAMS}"), SLOT);
         assert_eq!(hex::encode(ssz::Encode::as_ssz_bytes(&auth)), DELEGATED_AUTH_WITH_PARAMS);
-        assert_eq!(verify(&auth).unwrap(), (true, PARAMS));
+        assert_eq!(verify(&auth).unwrap(), (Some(pubkey(&DELEGATE_SECRET)), PARAMS));
     }
 
     #[test]
@@ -198,7 +202,7 @@ mod tests {
         let (_, auth) = delegated("relay-b.example.com", SLOT);
         assert_eq!(
             verify_with(&auth, &[EXPECTED_DATA, "relay-b.example.com"]).unwrap(),
-            (true, "")
+            (Some(pubkey(&DELEGATE_SECRET)), "")
         );
     }
 
@@ -309,7 +313,7 @@ mod tests {
         let (naming_the_delegate, _) = delegated(EXPECTED_DATA, SLOT);
         let naming_this_relay = sign(&PROPOSER_SECRET, EXPECTED_DATA.as_bytes(), SLOT);
         let signed_by_another_key = sign(&[0x33; 32], EXPECTED_DATA.as_bytes(), SLOT);
-        assert!(matches!(verify(&naming_this_relay), Ok((false, ""))));
+        assert!(matches!(verify(&naming_this_relay), Ok((None, ""))));
         assert!(matches!(
             verify(&naming_the_delegate),
             Err(ProposerApiError::RequestAuthDataMismatch)
@@ -325,8 +329,8 @@ mod tests {
     fn a_plain_auth_carries_params_too() {
         let plain = |data: String| sign(&PROPOSER_SECRET, data.as_bytes(), SLOT);
         let with_params = plain(format!("{EXPECTED_DATA}?{PARAMS}"));
-        assert!(matches!(verify(&with_params), Ok((false, PARAMS))));
-        assert!(matches!(verify_with(&with_params, &[]), Ok((false, PARAMS))));
+        assert!(matches!(verify(&with_params), Ok((None, PARAMS))));
+        assert!(matches!(verify_with(&with_params, &[]), Ok((None, PARAMS))));
 
         for (data, expected) in [
             (format!("{EXPECTED_DATA}?"), "an auth param is not key=value"),

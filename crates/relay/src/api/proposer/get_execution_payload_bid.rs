@@ -1,5 +1,6 @@
 use std::{net::SocketAddr, sync::Arc};
 
+use alloy_primitives::{B256, keccak256};
 use axum::{
     Extension,
     extract::{ConnectInfo, Path},
@@ -21,13 +22,14 @@ use http::{
     HeaderValue,
     header::{ACCEPT, CONTENT_TYPE},
 };
+use rustc_hash::FxHashSet;
 use ssz::Decode;
 use tracing::{info, warn};
 
 use super::{
     ProposerApi,
     get_payload::fork_name_from_header,
-    inclusion_list::{IL_KEY, auth_param, param_hash, signed_ack},
+    inclusion_list::{IL_KEY, MERGE_KEY, auth_param, is_merge_policy, param_hash, signed_ack},
     request_auth::verify_request_auth,
 };
 use crate::{
@@ -74,7 +76,7 @@ impl<A: Api> ProposerApi<A> {
                 request_slot: params.slot,
             });
         }
-        let (delegated, auth_params) = verify_request_auth(
+        let (delegate, auth_params) = verify_request_auth(
             &signed_request_auth,
             &proposer_api.relay_config.request_auth_data,
             proposer_api.chain_info.request_auth_domain,
@@ -96,7 +98,7 @@ impl<A: Api> ProposerApi<A> {
             auth_slot,
             auth_data_len,
             %auth_data,
-            delegated,
+            delegated = delegate.is_some(),
             auth_params,
             parent_hash = ?params.parent_hash,
             parent_root = ?params.parent_root,
@@ -181,6 +183,27 @@ impl<A: Api> ProposerApi<A> {
             );
             Some(ack)
         });
+        // The proposer's own block, when it offered one: how much of it the served payload holds
+        if let Some(policy) = auth_param(auth_params, MERGE_KEY).filter(|v| is_merge_policy(v)) {
+            match proposer_api.proposer_blocks.get(params.slot, &params.proposer_pubkey) {
+                None => info!(policy, "no proposer block held for the slot"),
+                Some(block) => {
+                    let served: FxHashSet<B256> =
+                        bid.submission.transactions().map(keccak256).collect();
+                    let held = block.tx_hashes.iter().filter(|tx| served.contains(*tx)).count();
+                    info!(
+                        policy,
+                        proposer_block_hash = %block.block_hash,
+                        block_hash = %bid.trace.block_hash,
+                        builder_pubkey = %bid.trace.builder_pubkey,
+                        proposer_txs = block.tx_hashes.len(),
+                        served_txs = bid.submission.num_txs(),
+                        proposer_txs_served = held,
+                        "proposer block report"
+                    );
+                }
+            }
+        }
         let signed_bid = bid.signed_bid;
 
         if let Some(ack) = ack.filter(|_| accepts_json) {

@@ -167,6 +167,9 @@ pub enum ProposerApiError {
 
     #[error("bid unchanged")]
     BidUnchanged,
+
+    #[error("a block is already held for the proposer's slot")]
+    ProposerBlockHeld,
 }
 
 impl ProposerApiError {
@@ -247,6 +250,8 @@ impl ProposerApiError {
             }
 
             ProposerApiError::ServiceUnavailableError => StatusCode::SERVICE_UNAVAILABLE,
+
+            ProposerApiError::ProposerBlockHeld => StatusCode::CONFLICT,
 
             ProposerApiError::PrimaryRequestFailed { status, .. } => *status,
 

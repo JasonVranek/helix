@@ -22,6 +22,8 @@ use tree_hash_derive::TreeHash;
 
 /// The auth param, and preference data key, of an inclusion list
 pub const IL_KEY: &str = "il";
+/// The auth param, and preference data key, of the proposer's own block for merging
+pub const MERGE_KEY: &str = "merge";
 /// "IL" and the application domain mask's low bytes
 const IL_ACK_DOMAIN_TYPE: [u8; 4] = [0x49, 0x4c, 0x00, 0x01];
 pub const MAX_LIST_BYTES: usize = 1 << 20;
@@ -74,10 +76,21 @@ impl InclusionLists {
         let txs =
             gloas::transaction_list(list).ok_or("the list is not an SSZ List[Transaction]")?;
         let tx_hashes = txs.into_iter().map(keccak256).collect();
+        self.insert_hashes(slot, proposer, hash, tx_hashes);
+        Ok(())
+    }
+
+    /// Stores the transaction hashes of an upload already checked against its hash
+    pub fn insert_hashes(
+        &self,
+        slot: u64,
+        proposer: BlsPublicKeyBytes,
+        hash: B256,
+        tx_hashes: Vec<B256>,
+    ) {
         let mut lists = self.0.lock();
         lists.retain(|(kept, ..), _| kept + KEEP_SLOTS >= slot);
         lists.insert((slot, proposer, hash), Arc::new(StoredList { tx_hashes }));
-        Ok(())
     }
 
     pub fn get(
@@ -87,6 +100,44 @@ impl InclusionLists {
         hash: B256,
     ) -> Option<Arc<StoredList>> {
         self.0.lock().get(&(slot, *proposer, hash)).cloned()
+    }
+}
+
+/// Whether `value` is a `merge` param: the proposer may or must have its own block merged
+pub fn is_merge_policy(value: &str) -> bool {
+    matches!(value, "may" | "must")
+}
+
+pub struct StoredBlock {
+    pub block_hash: B256,
+    pub tx_hashes: Vec<B256>,
+}
+
+/// The proposer's own block for merging, one per slot and proposer: the merging tile forwards a
+/// block as soon as it has the slot's attributes, so a second could not replace the first
+#[derive(Default)]
+pub struct ProposerBlocks(Mutex<FxHashMap<(u64, BlsPublicKeyBytes), Arc<StoredBlock>>>);
+
+impl ProposerBlocks {
+    /// Holds `block` unless the proposer already has one for the slot
+    pub fn insert_new(&self, slot: u64, proposer: BlsPublicKeyBytes, block: StoredBlock) -> bool {
+        let mut blocks = self.0.lock();
+        blocks.retain(|(kept, _), _| kept + KEEP_SLOTS >= slot);
+        match blocks.entry((slot, proposer)) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(Arc::new(block));
+                true
+            }
+        }
+    }
+
+    pub fn remove(&self, slot: u64, proposer: &BlsPublicKeyBytes) {
+        self.0.lock().remove(&(slot, *proposer));
+    }
+
+    pub fn get(&self, slot: u64, proposer: &BlsPublicKeyBytes) -> Option<Arc<StoredBlock>> {
+        self.0.lock().get(&(slot, *proposer)).cloned()
     }
 }
 
@@ -149,6 +200,32 @@ fn sign_ack(keypair: &BlsKeypair, domain: B256, message: IlAck) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_policy_is_may_or_must() {
+        assert!(is_merge_policy("may") && is_merge_policy("must"));
+        // A hash, as the param was before blocks were signed, is not a policy
+        assert!(!is_merge_policy("ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"));
+        assert!(!is_merge_policy("MAY") && !is_merge_policy(""));
+    }
+
+    #[test]
+    fn holds_one_block_per_slot_and_proposer() {
+        let blocks = ProposerBlocks::default();
+        let block = |byte| StoredBlock { block_hash: B256::repeat_byte(byte), tx_hashes: vec![] };
+        let (a, b) = (BlsPublicKeyBytes::repeat_byte(1), BlsPublicKeyBytes::repeat_byte(2));
+        assert!(blocks.insert_new(10, a, block(1)));
+        assert!(!blocks.insert_new(10, a, block(2)), "a second block for the slot");
+        assert_eq!(blocks.get(10, &a).unwrap().block_hash, B256::repeat_byte(1));
+        assert!(blocks.insert_new(10, b, block(3)) && blocks.insert_new(11, a, block(4)));
+
+        blocks.remove(10, &a);
+        assert!(blocks.get(10, &a).is_none());
+        // Kept for KEEP_SLOTS slots after their own
+        assert!(blocks.insert_new(10 + KEEP_SLOTS + 1, a, block(5)));
+        assert!(blocks.get(10, &b).is_none());
+        assert!(blocks.get(11, &a).is_some());
+    }
 
     const ACK_VECTOR_DOMAIN: &str =
         "0x494c00010b41be4cdb34d183dddca5398337626dcdcfaf1720c1202d3b95f84e";
