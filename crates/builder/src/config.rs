@@ -89,6 +89,10 @@ pub struct SpeculationConfig {
     /// same-builder bid; this builder-side value is also an absolute compute backstop.
     #[serde(default = "default_max_base_age_ms")]
     pub max_base_age_ms: u64,
+    /// Run each builder's first base of a slot once, unsent, to pay its cold costs.
+    /// A builder that sends a single base a slot is then never merged.
+    #[serde(default = "default_true")]
+    pub warmup: bool,
 }
 
 impl Default for SpeculationConfig {
@@ -97,6 +101,7 @@ impl Default for SpeculationConfig {
             enabled: true,
             max_streams: default_max_builder_streams(),
             max_base_age_ms: default_max_base_age_ms(),
+            warmup: true,
         }
     }
 }

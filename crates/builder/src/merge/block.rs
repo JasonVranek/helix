@@ -24,6 +24,7 @@ use helix_tcp_types::merging::{
     control::RelayConfigV1,
 };
 use rustc_hash::FxHashSet;
+use tracing::debug;
 
 use crate::{
     convert::{aaddr, au256, b256, eaddr, h256, payload_v3},
@@ -642,6 +643,7 @@ impl BlockMerger {
         let base_fee = self.base.header.base_fee_per_gas.unwrap_or_default();
         let cost = U256::from(base_fee) * U256::from(cx.relay.distribution_gas_limit);
         if total <= cost {
+            debug!(orders = self.revenues.len(), %total, %cost, "merged revenue does not cover the distribution");
             return Ok(None);
         }
         let coinbase = aaddr(self.base.header.coinbase);
@@ -662,6 +664,14 @@ impl BlockMerger {
         let paid_out: U256 = to.iter().map(|(_, v)| *v).sum();
         let builder_revenue = total.saturating_sub(paid_out);
         if builder_revenue.is_zero() || proposer_value <= self.best_value + cx.min_increase {
+            debug!(
+                orders = self.revenues.len(),
+                %total,
+                %builder_revenue,
+                %proposer_value,
+                best_value = %self.best_value,
+                "nothing to emit"
+            );
             return Ok(None);
         }
 
@@ -706,6 +716,15 @@ impl BlockMerger {
             let (receipt, report) = evm
                 .execute_tx(&payment, header, &mut cumulative, signer)
                 .map_err(|_| "payment_invalid")?;
+            debug!(
+                succeeded = receipt.succeeded,
+                gas_limit = payment.gas_limit(),
+                gas_used = report.gas_used,
+                state_gas_used = report.state_gas_used,
+                result = ?report.result,
+                output = %hex::encode(&report.output),
+                "distribution payment"
+            );
             if !receipt.succeeded {
                 return Err("payment_reverted");
             }

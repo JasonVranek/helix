@@ -161,7 +161,7 @@ fn main() -> eyre::Result<()> {
             max_base_age: std::time::Duration::from_millis(
                 merging_config.speculation.max_base_age_ms,
             ),
-            warmup: true,
+            warmup: merging_config.speculation.warmup,
             blacklist: disallow,
             record: merging_config.record.clone(),
         };
