@@ -232,6 +232,11 @@ impl GloasBidSubmission {
         transaction_slices(ExecutionPayloadView::transactions(self.execution_payload())).len()
     }
 
+    /// The payload's transactions, each as its EIP-2718 bytes
+    pub fn transactions(&self) -> impl ExactSizeIterator<Item = &[u8]> {
+        transaction_slices(ExecutionPayloadView::transactions(self.execution_payload()))
+    }
+
     fn withdrawals(&self) -> &[u8] {
         let payload = self.execution_payload();
         &payload[ExecutionPayloadView::withdrawals_offset(payload) as usize..
@@ -603,6 +608,11 @@ pub(crate) fn payload_layout_ok(d: &[u8]) -> bool {
         (bal - withdrawals).is_multiple_of(WITHDRAWAL_SIZE) &&
         (bal - withdrawals) / WITHDRAWAL_SIZE <= MAX_WITHDRAWALS_PER_PAYLOAD &&
         transactions_layout_ok(&d[txs..withdrawals])
+}
+
+/// The transactions of an SSZ `List[Transaction, MAX_TRANSACTIONS_PER_PAYLOAD]`, if it is one
+pub fn transaction_list(txs: &[u8]) -> Option<Vec<&[u8]>> {
+    transactions_layout_ok(txs).then(|| transaction_slices(txs).collect())
 }
 
 fn transactions_layout_ok(txs: &[u8]) -> bool {

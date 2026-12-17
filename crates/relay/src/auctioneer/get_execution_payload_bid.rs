@@ -40,6 +40,7 @@ impl<B: BidAdjustor> Context<B> {
                 trace: trace.clone(),
                 block_number: served.submission.block_number(),
                 extra_data: served.submission.extra_data().to_vec(),
+                submission: served.submission.clone(),
             })
         });
         let _ = res_tx.send(result);

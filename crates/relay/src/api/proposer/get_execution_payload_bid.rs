@@ -9,7 +9,7 @@ use axum::{
 use helix_common::{
     GetHeaderTrace, RequestTimings,
     api::{
-        HEADER_START_TIME_UNIX_MS, HEADER_TIMEOUT_MS,
+        HEADER_BUILDER_ENTRIES, HEADER_START_TIME_UNIX_MS, HEADER_TIMEOUT_MS,
         proposer_api::{GetExecutionPayloadBidParams, GetHeaderParams},
     },
     api_provider::{ApiProvider, header_ip_addr, header_u64},
@@ -17,11 +17,19 @@ use helix_common::{
     utils::{extract_request_id, utcnow_ns},
 };
 use helix_types::{ForkName, SignedBuilderRequestAuth, Slot, ssz_json};
-use http::{HeaderValue, header::CONTENT_TYPE};
+use http::{
+    HeaderValue,
+    header::{ACCEPT, CONTENT_TYPE},
+};
 use ssz::Decode;
 use tracing::{info, warn};
 
-use super::{ProposerApi, get_payload::fork_name_from_header, request_auth::verify_request_auth};
+use super::{
+    ProposerApi,
+    get_payload::fork_name_from_header,
+    inclusion_list::{IL_KEY, auth_param, param_hash, signed_ack},
+    request_auth::verify_request_auth,
+};
 use crate::{
     api::{
         Api,
@@ -140,7 +148,57 @@ impl<A: Api> ProposerApi<A> {
             bid.extra_data,
         );
         info!(block_hash =% bid.trace.block_hash, value =? bid.trace.value, "delivering bid");
+
+        // An inclusion list the auth commits to gets an ack, which only a JSON answer carries
+        let accepts_json = headers
+            .get(ACCEPT)
+            .and_then(|accept| accept.to_str().ok())
+            .is_none_or(|accept| accept.contains("application/json") || accept.contains("*/*"));
+        let ack = auth_param(auth_params, IL_KEY).and_then(param_hash).and_then(|hash| {
+            let Some(list) =
+                proposer_api.inclusion_lists.get(params.slot, &params.proposer_pubkey, hash)
+            else {
+                info!(%hash, "no inclusion list stored for the il param");
+                return None;
+            };
+            let (message, ack) = signed_ack(
+                &proposer_api.signing_context.keypair,
+                proposer_api.il_ack_domain,
+                params.slot,
+                &params.proposer_pubkey,
+                hash,
+                &list,
+                &bid.submission,
+            );
+            info!(
+                il_hash = %hash,
+                block_hash = %message.block_hash,
+                list_txs = list.tx_hashes.len(),
+                payload_txs = bid.submission.num_txs(),
+                satisfied = message.satisfied,
+                missing = message.missing.len(),
+                "inclusion list ack"
+            );
+            Some(ack)
+        });
         let signed_bid = bid.signed_bid;
+
+        if let Some(ack) = ack.filter(|_| accepts_json) {
+            let data = ssz_json::to_json(&ssz_json::SIGNED_EXECUTION_PAYLOAD_BID, &signed_bid)
+                .map_err(|err| {
+                    warn!(%err, "could not render the signed bid as json");
+                    ProposerApiError::InternalServerError
+                })?;
+            let entries = [serde_json::json!({
+                "key": IL_KEY,
+                "value": alloy_primitives::hex::encode_prefixed(ack),
+            })];
+            let body =
+                serde_json::json!({ "version": ForkName::Gloas, "data": data, "entries": entries });
+            let mut response = axum::Json(body).into_response();
+            response.headers_mut().insert(HEADER_BUILDER_ENTRIES, HeaderValue::from_static("1"));
+            return Ok(response);
+        }
 
         match Encoding::from_accept(&headers) {
             Encoding::Json => {

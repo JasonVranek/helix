@@ -106,6 +106,8 @@ pub struct ServedGloasBid {
     pub trace: BidTrace,
     pub block_number: u64,
     pub extra_data: Vec<u8>,
+    /// The served payload's submission, a cheap clone, for checks off the auctioneer
+    pub submission: helix_types::GloasBidSubmission,
 }
 pub type SubmitBuilderPreferencesResult = Result<(), ProposerApiError>;
 
