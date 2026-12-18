@@ -1,16 +1,16 @@
 use std::{net::SocketAddr, sync::Arc};
 
-use alloy_primitives::{B256, keccak256};
 use axum::{
     Extension,
     extract::{ConnectInfo, Path},
     http::HeaderMap,
     response::IntoResponse,
 };
+use base64::{Engine, prelude::BASE64_STANDARD};
 use helix_common::{
     GetHeaderTrace, RequestTimings,
     api::{
-        HEADER_BUILDER_ENTRIES, HEADER_START_TIME_UNIX_MS, HEADER_TIMEOUT_MS,
+        HEADER_START_TIME_UNIX_MS, HEADER_TIMEOUT_MS,
         proposer_api::{GetExecutionPayloadBidParams, GetHeaderParams},
     },
     api_provider::{ApiProvider, header_ip_addr, header_u64},
@@ -18,23 +18,19 @@ use helix_common::{
     utils::{extract_request_id, utcnow_ns},
 };
 use helix_types::{ForkName, SignedBuilderRequestAuth, Slot, ssz_json};
-use http::{
-    HeaderValue,
-    header::{ACCEPT, CONTENT_TYPE},
-};
-use rustc_hash::FxHashSet;
-use ssz::Decode;
+use http::{HeaderValue, header::CONTENT_TYPE};
+use ssz::{Decode, Encode};
 use tracing::{info, warn};
 
 use super::{
     ProposerApi,
     get_payload::fork_name_from_header,
-    inclusion_list::{IL_KEY, MERGE_KEY, auth_param, is_merge_policy, param_hash, signed_ack},
-    request_auth::verify_request_auth,
+    proposer_block::merge_report,
+    request_auth::{merge_policy, verify_request_auth},
 };
 use crate::{
     api::{
-        Api,
+        Api, HEADER_BUILDER_ENTRIES,
         proposer::{CONSENSUS_VERSION_HEADER, error::ProposerApiError},
     },
     spine::messages::GetHeaderServed,
@@ -119,6 +115,21 @@ impl<A: Api> ProposerApi<A> {
         };
         trace.best_bid_fetched = utcnow_ns();
 
+        let report = merge_report(
+            &proposer_api.local_cache.proposer_delegations,
+            params.slot,
+            &params.proposer_pubkey,
+            merge_policy(auth_params),
+            &bid,
+        );
+        if report.as_ref().is_some_and(|report| !report.servable()) {
+            return Err(ProposerApiError::NoBidPrepared);
+        }
+        let entries = report.map(|report| {
+            let relay = &proposer_api.signing_context.keypair;
+            report.sign(params.slot, &params.proposer_pubkey, bid.trace.block_hash, relay)
+        });
+
         let served = GetHeaderServed {
             slot: params.slot,
             receive_ns: trace.receive,
@@ -150,88 +161,17 @@ impl<A: Api> ProposerApi<A> {
             bid.extra_data,
         );
         info!(block_hash =% bid.trace.block_hash, value =? bid.trace.value, "delivering bid");
-
-        // An inclusion list the auth commits to gets an ack, which only a JSON answer carries
-        let accepts_json = headers
-            .get(ACCEPT)
-            .and_then(|accept| accept.to_str().ok())
-            .is_none_or(|accept| accept.contains("application/json") || accept.contains("*/*"));
-        let ack = auth_param(auth_params, IL_KEY).and_then(param_hash).and_then(|hash| {
-            let Some(list) =
-                proposer_api.inclusion_lists.get(params.slot, &params.proposer_pubkey, hash)
-            else {
-                info!(%hash, "no inclusion list stored for the il param");
-                return None;
-            };
-            let (message, ack) = signed_ack(
-                &proposer_api.signing_context.keypair,
-                proposer_api.il_ack_domain,
-                params.slot,
-                &params.proposer_pubkey,
-                hash,
-                &list,
-                &bid.submission,
-            );
-            info!(
-                il_hash = %hash,
-                block_hash = %message.block_hash,
-                list_txs = list.tx_hashes.len(),
-                payload_txs = bid.submission.num_txs(),
-                satisfied = message.satisfied,
-                missing = message.missing.len(),
-                "inclusion list ack"
-            );
-            Some(ack)
-        });
-        // The proposer's own block, when it offered one: how much of it the served payload holds
-        if let Some(policy) = auth_param(auth_params, MERGE_KEY).filter(|v| is_merge_policy(v)) {
-            match proposer_api.proposer_blocks.get(params.slot, &params.proposer_pubkey) {
-                None => info!(policy, "no proposer block held for the slot"),
-                Some(block) => {
-                    let served: FxHashSet<B256> =
-                        bid.submission.transactions().map(keccak256).collect();
-                    let held = block.tx_hashes.iter().filter(|tx| served.contains(*tx)).count();
-                    info!(
-                        policy,
-                        proposer_block_hash = %block.block_hash,
-                        block_hash = %bid.trace.block_hash,
-                        builder_pubkey = %bid.trace.builder_pubkey,
-                        proposer_txs = block.tx_hashes.len(),
-                        served_txs = bid.submission.num_txs(),
-                        proposer_txs_served = held,
-                        "proposer block report"
-                    );
-                }
-            }
-        }
         let signed_bid = bid.signed_bid;
 
-        if let Some(ack) = ack.filter(|_| accepts_json) {
-            let data = ssz_json::to_json(&ssz_json::SIGNED_EXECUTION_PAYLOAD_BID, &signed_bid)
-                .map_err(|err| {
-                    warn!(%err, "could not render the signed bid as json");
-                    ProposerApiError::InternalServerError
-                })?;
-            let entries = [serde_json::json!({
-                "key": IL_KEY,
-                "value": alloy_primitives::hex::encode_prefixed(ack),
-            })];
-            let body =
-                serde_json::json!({ "version": ForkName::Gloas, "data": data, "entries": entries });
-            let mut response = axum::Json(body).into_response();
-            response.headers_mut().insert(HEADER_BUILDER_ENTRIES, HeaderValue::from_static("1"));
-            return Ok(response);
-        }
-
-        match Encoding::from_accept(&headers) {
+        let mut response = match Encoding::from_accept(&headers) {
             Encoding::Json => {
                 let data = ssz_json::to_json(&ssz_json::SIGNED_EXECUTION_PAYLOAD_BID, &signed_bid)
                     .map_err(|err| {
                         warn!(%err, "could not render the signed bid as json");
                         ProposerApiError::InternalServerError
                     })?;
-                Ok(axum::Json(serde_json::json!({ "version": ForkName::Gloas, "data": data }))
-                    .into_response())
+                axum::Json(serde_json::json!({ "version": ForkName::Gloas, "data": data }))
+                    .into_response()
             }
             Encoding::Ssz => {
                 let mut response = signed_bid.into_response();
@@ -241,8 +181,14 @@ impl<A: Api> ProposerApi<A> {
                     CONSENSUS_VERSION_HEADER,
                     HeaderValue::from_str(&ForkName::Gloas.to_string()).unwrap(),
                 );
-                Ok(response)
+                response
             }
+        };
+        if let Some(entries) = entries {
+            let header = BASE64_STANDARD.encode(entries.as_ssz_bytes());
+            // Base64 is always a valid header value
+            response.headers_mut().insert(HEADER_BUILDER_ENTRIES, header.parse().unwrap());
         }
+        Ok(response)
     }
 }

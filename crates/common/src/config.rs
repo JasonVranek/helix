@@ -670,7 +670,6 @@ impl RouterConfig {
             Route::GetExecutionPayloadBid,
             Route::ExecutionPayloadBidStream,
             Route::SubmitBuilderPreferences,
-            Route::SubmitPreferenceData,
             Route::SubmitSignedBeaconBlock,
         ]);
 
@@ -803,7 +802,6 @@ pub enum Route {
     GetExecutionPayloadBid,
     ExecutionPayloadBidStream,
     SubmitBuilderPreferences,
-    SubmitPreferenceData,
     SubmitSignedBeaconBlock,
 }
 
@@ -830,9 +828,6 @@ impl Route {
             }
             Route::SubmitBuilderPreferences => {
                 format!("{PATH_PROPOSER_API}{PATH_SUBMIT_BUILDER_PREFERENCES}")
-            }
-            Route::SubmitPreferenceData => {
-                format!("{PATH_PROPOSER_API}{PATH_SUBMIT_PREFERENCE_DATA}")
             }
             Route::SubmitSignedBeaconBlock => {
                 format!("{PATH_PROPOSER_API}{PATH_SUBMIT_SIGNED_BEACON_BLOCK}")

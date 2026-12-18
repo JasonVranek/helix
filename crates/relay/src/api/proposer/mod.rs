@@ -4,12 +4,11 @@ mod get_execution_payload_bid;
 pub(crate) mod get_header;
 pub(crate) mod get_payload;
 mod header_stream;
-mod inclusion_list;
 mod ip_tracker;
+mod proposer_block;
 mod register;
-mod request_auth;
+pub(crate) mod request_auth;
 mod submit_builder_preferences;
-mod submit_preference_data;
 mod submit_signed_beacon_block;
 mod tile;
 
@@ -42,7 +41,6 @@ use uuid::Uuid;
 use crate::{
     api::{Api, proposer::ip_tracker::IpTracker, router::Terminating},
     auctioneer::AuctioneerHandle,
-    block_merging::ProposerContribution,
     gossip::GrpcGossiperClientManager,
     registration::RegWorkerHandle,
     spine::messages::{
@@ -75,11 +73,6 @@ pub struct ProposerApi<A: Api> {
     pub payload_answered: Arc<StandaloneProducer<GetPayloadAnswered>>,
     pub registrations_answered: Arc<StandaloneProducer<RegistrationsAnswered>>,
     pub proposer_registered: Arc<StandaloneProducer<ProposerRegistered>>,
-    pub inclusion_lists: Arc<inclusion_list::InclusionLists>,
-    pub proposer_blocks: Arc<inclusion_list::ProposerBlocks>,
-    pub il_ack_domain: alloy_primitives::B256,
-    /// Proposers' own blocks for the merging tile; unset when merging is off
-    merge_contributions: Option<crossbeam_channel::Sender<Arc<ProposerContribution>>>,
 }
 
 impl<A: Api> ProposerApi<A> {
@@ -105,7 +98,6 @@ impl<A: Api> ProposerApi<A> {
         registrations_answered: StandaloneProducer<RegistrationsAnswered>,
         proposer_registered: StandaloneProducer<ProposerRegistered>,
     ) -> Self {
-        let chain_info_genesis_fork_version = chain_info.spec.genesis_fork_version;
         Self {
             local_cache,
             db,
@@ -128,20 +120,7 @@ impl<A: Api> ProposerApi<A> {
             payload_answered: Arc::new(payload_answered),
             registrations_answered: Arc::new(registrations_answered),
             proposer_registered: Arc::new(proposer_registered),
-            inclusion_lists: Default::default(),
-            proposer_blocks: Default::default(),
-            il_ack_domain: inclusion_list::il_ack_domain(chain_info_genesis_fork_version),
-            merge_contributions: None,
         }
-    }
-
-    /// Hands proposers' own blocks, uploaded under the `merge` key, to the merging tile
-    pub fn with_merge_contributions(
-        mut self,
-        tx: crossbeam_channel::Sender<Arc<ProposerContribution>>,
-    ) -> Self {
-        self.merge_contributions = Some(tx);
-        self
     }
 
     fn report_request(

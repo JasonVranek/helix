@@ -165,6 +165,23 @@ impl<B: BidAdjustor> Tile<HelixSpine> for Auctioneer<B> {
 
         adapter.consume(|submission: DecodedSubmission, producers| {
             match self.ctx.decoded.get(submission.decoded_submission_id) {
+                // The decoder's fence accepted it: the merging tile forwards it, and it is
+                // never sorted, simulated or served
+                Some(submission_data) if submission_data.submission_data.proposer_block => {
+                    let data = &submission_data.submission_data;
+                    info!(
+                        slot = data.bid_slot(),
+                        block_hash = %data.block_hash(),
+                        "proposer block accepted for merging"
+                    );
+                    send_submission_result(
+                        producers,
+                        &self.ctx.future_results,
+                        data.submission_id,
+                        data.submission_ref,
+                        Ok(()),
+                    );
+                }
                 Some(submission_data) => {
                     let event = Event::Submission { submission_data };
                     self.state.step(event, &mut self.ctx, &mut self.tel, producers);

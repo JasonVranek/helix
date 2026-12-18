@@ -1,5 +1,8 @@
 use axum::response::{IntoResponse, Response};
-use helix_common::{decoder::DecoderError, local_cache::AuctioneerError, simulator::BlockSimError};
+use helix_common::{
+    decoder::DecoderError, local_cache::AuctioneerError, proposer_delegation::DelegationError,
+    simulator::BlockSimError,
+};
 use helix_database::error::DatabaseError;
 use helix_types::{BlockValidationError, BlsPublicKeyBytes, HydrationError, SigError};
 use http::StatusCode;
@@ -61,6 +64,12 @@ pub enum BuilderApiError {
         "submission pubkey doesn't match registration message pubkey; expected: {0}, receieved: {1}"
     )]
     InvalidBuilderPubkey(BlsPublicKeyBytes, BlsPublicKeyBytes),
+
+    #[error("proposer block: {0}")]
+    ProposerBlock(&'static str),
+
+    #[error("proposer block: {0}")]
+    ProposerDelegation(#[from] DelegationError),
 }
 
 impl IntoResponse for BuilderApiError {
@@ -88,7 +97,13 @@ impl BuilderApiError {
             BuilderApiError::SigError(_) |
             BuilderApiError::SimOnNextSlot |
             BuilderApiError::InvalidBuilderPubkey(_, _) |
+            BuilderApiError::ProposerBlock(_) |
             BuilderApiError::DeliveringPayload { .. } => StatusCode::BAD_REQUEST,
+
+            BuilderApiError::ProposerDelegation(DelegationError::AlreadyAccepted) => {
+                StatusCode::CONFLICT
+            }
+            BuilderApiError::ProposerDelegation(_) => StatusCode::BAD_REQUEST,
 
             BuilderApiError::InvalidApiKey |
             BuilderApiError::UntrustedBuilderOnDehydratedPayload => StatusCode::UNAUTHORIZED,

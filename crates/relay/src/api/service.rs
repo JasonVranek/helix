@@ -110,6 +110,7 @@ pub async fn run_api_service<A: Api>(
         future_results,
         web_socket_connections,
         operator_api.clone(),
+        proposer_api.chain_info.request_auth_domain,
     );
     let builder_api = Arc::new(builder_api);
 

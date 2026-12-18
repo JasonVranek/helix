@@ -324,6 +324,7 @@ impl<B: BidAdjustor> Context<B> {
         }
         self.completed_dry_run = false;
         self.bid_sorter.process_slot(bid_slot.as_u64());
+        self.cache.proposer_delegations.prune_before(bid_slot.as_u64());
 
         // record cache sizes before clearing
         CACHE_SIZE.with_label_values(&["payloads"]).set(self.payloads.len() as f64);

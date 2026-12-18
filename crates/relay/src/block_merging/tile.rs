@@ -191,8 +191,7 @@ pub struct BlockMergingTile {
     slot_events: Arc<SharedVector<SlotUpdate>>,
     merged_blocks: Arc<SharedVector<BlockMergeResponse>>,
     block_merging_enabled: Arc<AtomicBool>,
-    /// Proposers' own blocks from the preference data route, held until their slot starts
-    contribution_rx: Option<crossbeam_channel::Receiver<Arc<ProposerContribution>>>,
+    /// Proposers' own blocks, held until their slot starts
     pending_contributions: Vec<Arc<ProposerContribution>>,
 
     // Buffered during `poll_with` (the connector is exclusively borrowed
@@ -462,7 +461,6 @@ impl BlockMergingTile {
             slot_events,
             merged_blocks,
             block_merging_enabled,
-            contribution_rx: None,
             pending_contributions: Vec::new(),
             to_disconnect: Vec::new(),
             to_register: Vec::new(),
@@ -476,20 +474,8 @@ impl BlockMergingTile {
         }
     }
 
-    /// Takes proposers' own blocks from the preference data route
-    pub fn with_contributions(
-        mut self,
-        rx: crossbeam_channel::Receiver<Arc<ProposerContribution>>,
-    ) -> Self {
-        self.contribution_rx = Some(rx);
-        self
-    }
-
     /// Forwards each held contribution once its slot has started; drops those for past slots
     fn take_contributions(&mut self) {
-        if let Some(rx) = &self.contribution_rx {
-            self.pending_contributions.extend(rx.try_iter());
-        }
         if self.pending_contributions.is_empty() || self.slot.slot_start.is_none() {
             return;
         }
@@ -504,7 +490,7 @@ impl BlockMergingTile {
             info!(
                 slot = bid_slot,
                 block_hash = %contribution.submission.block_hash(),
-                txs = contribution.tx_hashes.len(),
+                txs = contribution.submission.num_txs(),
                 connected = self.conn.active,
                 "forwarding a proposer's own block to the merging builder"
             );
@@ -804,6 +790,7 @@ impl BlockMergingTile {
             apply_blacklist: self.slot.apply_blacklist,
         };
         debug!(slot = self.slot.bid_slot, %parent_hash, "merging slot start");
+        let restart = self.slot.slot_start.is_some();
 
         if self.conn.active &&
             let Some(token) = self.token
@@ -813,6 +800,12 @@ impl BlockMergingTile {
             self.connector.send_with(token, |buf| buf.extend_from_slice(&self.encode_buf));
         }
         self.slot.slot_start = Some(msg);
+        // The engine drops the earlier parent's pool, so a proposer's own block goes again
+        if restart {
+            for ix in 0..self.slot.contributions.len() {
+                self.forward_contribution(ix, self.token);
+            }
+        }
     }
 
     fn report_slot_stats(&mut self) {
@@ -901,6 +894,20 @@ impl BlockMergingTile {
         let decoded = self.decoded.clone();
         let Some(data) = decoded.get(decoded_submission_id) else { return };
         let sub = &data.submission_data;
+        // Replayed as a contribution, never through the decoded log
+        if sub.proposer_block {
+            if let (Submission::Full(signed), Some(merging)) = (&sub.submission, &sub.merging_data)
+            {
+                self.pending_contributions.push(Arc::new(ProposerContribution {
+                    slot: sub.bid_slot(),
+                    submission: signed.clone(),
+                    merging: merging.clone(),
+                    received_ns: sub.trace.receive_ns.0,
+                }));
+                self.take_contributions();
+            }
+            return;
+        }
         let read_ns = sub.trace.read_body_ns.0.max(sub.trace.receive_ns.0);
         let decoded_ns = sub.trace.decoded_ns.0;
 
@@ -1104,10 +1111,12 @@ impl BlockMergingTile {
         let new_orders =
             order_hashes.iter().filter(|hash| !self.conn.orders_sent.contains(*hash)).count()
                 as u32;
-        if (self.conn.orders_sent.len() as u32).saturating_add(new_orders) >
-            self.conn.max_orders_per_slot ||
-            frame.len() > self.conn.max_frame_bytes as usize
-        {
+        // `merge=must` depends on a proposer's own block, so other blocks' orders cannot
+        // use up its room
+        let over_orders = !matches!(replay, ReplayEvent::Contribution(_)) &&
+            (self.conn.orders_sent.len() as u32).saturating_add(new_orders) >
+                self.conn.max_orders_per_slot;
+        if over_orders || frame.len() > self.conn.max_frame_bytes as usize {
             self.stats.skipped_over_limits += 1;
             debug!(?token, %block_hash, "skipping mergeable block over builder limits");
             return;
@@ -1297,6 +1306,7 @@ mod tests {
                 fork_name: ForkName::Deneb,
             },
             is_pessimistic: false,
+            proposer_block: false,
         };
         SubmissionDataWithSpan { submission_data, span: tracing::Span::none() }
     }
@@ -1345,10 +1355,10 @@ mod tests {
     /// has, and is dropped once its slot has passed
     #[test]
     fn contributions_wait_for_their_slot() {
-        let (tx, rx) = crossbeam_channel::bounded(4);
-        let mut tile = test_tile(true).with_contributions(rx);
+        let mut tile = test_tile(true);
         for slot in [6, 7, 8] {
-            tx.send(Arc::new(crate::block_merging::contribution::test_contribution(slot))).unwrap();
+            tile.pending_contributions
+                .push(Arc::new(crate::block_merging::contribution::test_contribution(slot)));
         }
         let slots =
             |held: &[Arc<ProposerContribution>]| held.iter().map(|c| c.slot).collect::<Vec<_>>();
@@ -1368,6 +1378,22 @@ mod tests {
         assert_eq!(slots(&tile.slot.contributions), [7]);
         assert!(matches!(tile.slot.replay_log[..], [ReplayEvent::Contribution(0)]));
         assert_eq!(slots(&tile.pending_contributions), [8]);
+    }
+
+    /// A block the decoder's fence accepted is held as a contribution, not forwarded or logged
+    /// for replay as an ordinary decoded submission
+    #[test]
+    fn a_proposer_block_is_held_as_a_contribution() {
+        let mut tile = test_tile(true);
+        let mut submission = test_submission(5, B256::repeat_byte(7), false);
+        submission.submission_data.proposer_block = true;
+        let decoded_submission_id = tile.decoded.push(submission);
+
+        tile.forward_decoded(decoded_submission_id, None);
+
+        assert_eq!(tile.pending_contributions.len(), 1);
+        assert!(tile.slot.replay_log.is_empty());
+        assert_eq!(tile.stats.skipped_no_slot_start, 0);
     }
 
     fn reject(slot: u64, code: RejectCode) -> RejectV1 {

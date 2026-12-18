@@ -13,19 +13,19 @@ use axum::{
     },
     response::IntoResponse,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use helix_common::{
     GetHeaderTrace, RequestTimings,
     api::{
-        HEADER_REQUEST_AUTH, HEADER_START_TIME_UNIX_MS, HEADER_TIMEOUT_MS,
+        HEADER_START_TIME_UNIX_MS, HEADER_TIMEOUT_MS,
         proposer_api::{GetExecutionPayloadBidParams, GetHeaderParams},
     },
     api_provider::{ApiProvider, header_u64},
+    proposer_delegation::MergePolicy,
     utils::{extract_request_id, utcnow_ns},
 };
-use helix_types::{ForkName, SignedBuilderRequestAuth, Slot};
+use helix_types::{ForkName, Slot};
 use http::HeaderMap;
-use ssz::Decode;
+use ssz::Encode;
 use tokio::time::Instant;
 use tracing::{Instrument, debug, error, info, trace, warn};
 
@@ -34,22 +34,23 @@ use super::{
     error::ProposerApiError,
     get_header::ValidatedHeaderRequest,
     header_stream::{
-        FRAME_HEADER_LEN, FRAME_KIND_BID, ProposerStream, SendResult, StreamSchedule, fork_byte,
+        FRAME_HEADER_LEN, FRAME_KIND_BID, FRAME_KIND_ENTRIES, ProposerStream, SendResult,
+        StreamSchedule, fork_byte,
     },
-    request_auth::verify_request_auth,
+    proposer_block::merge_report,
+    request_auth::{decode_request_auth, merge_policy, verify_request_auth},
 };
 use crate::{
     api::{Api, router::Terminating},
     spine::messages::GetHeaderServed,
 };
 
-/// Base64 of the largest valid ssz `SignedBuilderRequestAuth`: 112 fixed bytes and 4096 of data.
-const MAX_REQUEST_AUTH_HEADER_LEN: usize = (112 + 4096usize).div_ceil(3) * 4;
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(100);
 
 impl<A: Api> ProposerApi<A> {
     /// Gloas `getExecutionPayloadBid` as a websocket stream, scheduled as `header_stream`. With no
-    /// body, the request auth comes in [`HEADER_REQUEST_AUTH`].
+    /// body, the request auth comes in
+    /// [`HEADER_REQUEST_AUTH`](helix_common::api::HEADER_REQUEST_AUTH).
     #[tracing::instrument(skip_all, err(level = tracing::Level::TRACE), fields(id =% extract_request_id(&headers), slot = params.slot, parent_hash =? params.parent_hash, parent_root =? params.parent_root))]
     pub async fn execution_payload_bid_stream(
         Extension(proposer_api): Extension<Arc<ProposerApi<A>>>,
@@ -167,6 +168,7 @@ impl<A: Api> ProposerApi<A> {
             api: proposer_api,
             terminating,
             params,
+            merge_policy: merge_policy(auth_params),
             is_mev_boost,
             user_agent,
             ip_addr,
@@ -181,25 +183,13 @@ impl<A: Api> ProposerApi<A> {
     }
 }
 
-/// A GET has no body, so the auth comes as standard padded base64 of its ssz.
-fn decode_request_auth(headers: &HeaderMap) -> Result<SignedBuilderRequestAuth, ProposerApiError> {
-    let auth = headers
-        .get(HEADER_REQUEST_AUTH)
-        .ok_or(ProposerApiError::InvalidRequestAuthHeader("is missing"))?;
-    if auth.len() > MAX_REQUEST_AUTH_HEADER_LEN {
-        return Err(ProposerApiError::InvalidRequestAuthHeader("is too long"));
-    }
-    let auth = STANDARD
-        .decode(auth.as_bytes())
-        .map_err(|_| ProposerApiError::InvalidRequestAuthHeader("is not base64"))?;
-    Ok(SignedBuilderRequestAuth::from_ssz_bytes(&auth)?)
-}
-
 /// Per-connection state, moved into the task that owns the upgraded socket.
 struct ExecutionPayloadBidStream<A: Api> {
     api: Arc<ProposerApi<A>>,
     terminating: Arc<AtomicBool>,
     params: GetExecutionPayloadBidParams,
+    /// The `merge` policy the stream's own auth names, a floor under the slot's stored one
+    merge_policy: Option<MergePolicy>,
     is_mev_boost: bool,
     user_agent: Option<String>,
     ip_addr: Option<IpAddr>,
@@ -250,7 +240,30 @@ impl<A: Api> ProposerStream for ExecutionPayloadBidStream<A> {
 
         let block_hash = bid.trace.block_hash;
         let value = bid.trace.value;
+        // Set before the merge check, so a refused bid is checked once, not on every tick
         *last_sent = Some((block_hash, value));
+
+        let report = merge_report(
+            &self.api.local_cache.proposer_delegations,
+            self.params.slot,
+            &self.params.proposer_pubkey,
+            self.merge_policy,
+            &bid,
+        );
+        if report.as_ref().is_some_and(|report| !report.servable()) {
+            return SendResult::Skipped;
+        }
+        if let Some(report) = report {
+            let relay = &self.api.signing_context.keypair;
+            let entries =
+                report.sign(self.params.slot, &self.params.proposer_pubkey, block_hash, relay);
+            let mut frame = vec![FRAME_KIND_ENTRIES, fork_byte(ForkName::Gloas)];
+            frame.extend(entries.as_ssz_bytes());
+            if let Err(err) = socket.send(Message::binary(frame)).await {
+                debug!(%err, "failed to send bid entries");
+                return SendResult::Closed;
+            }
+        }
 
         let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + bid.signed_bid.len());
         frame.extend_from_slice(&[FRAME_KIND_BID, fork_byte(ForkName::Gloas)]);
@@ -300,11 +313,16 @@ impl<A: Api> ProposerStream for ExecutionPayloadBidStream<A> {
 
 #[cfg(test)]
 mod tests {
-    use helix_types::{BlsSignatureBytes, BuilderRequestAuth, RequestAuthData};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use helix_common::api::HEADER_REQUEST_AUTH;
+    use helix_types::{
+        BlsSignatureBytes, BuilderRequestAuth, RequestAuthData, SignedBuilderRequestAuth,
+    };
     use http::HeaderValue;
     use ssz::Encode;
 
     use super::*;
+    use crate::api::proposer::request_auth::MAX_REQUEST_AUTH_HEADER_LEN;
 
     fn headers(auth: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();

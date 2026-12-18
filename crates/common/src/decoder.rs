@@ -16,9 +16,10 @@ use helix_types::{
     DehydratedBidSubmissionFuluWithMergingData, DehydratedBidSubmissionGloas,
     DehydratedBidSubmissionGloasV1, DehydratedBidSubmissionGloasV1WithMergingData, ForkName,
     ForkVersionDecode, GloasBidSubmission, MergeType, SignedBidSubmission, SignedBidSubmissionFulu,
-    SignedBidSubmissionGloas, SignedBidSubmissionWithAdjustments,
-    SignedBidSubmissionWithAdjustmentsAndMergingData, SignedBidSubmissionWithMergingData,
-    Submission, WithAdjustments, WithAdjustmentsAndMergingData, WithMergingData,
+    SignedBidSubmissionGloas, SignedBidSubmissionGloasWithMergingData,
+    SignedBidSubmissionWithAdjustments, SignedBidSubmissionWithAdjustmentsAndMergingData,
+    SignedBidSubmissionWithMergingData, Submission, WithAdjustments, WithAdjustmentsAndMergingData,
+    WithMergingData,
 };
 use http::{
     HeaderMap, HeaderValue, StatusCode,
@@ -71,6 +72,9 @@ pub enum DecoderError {
 
     #[error("unsupported combination: {0}")]
     UnsupportedCombination(&'static str),
+
+    #[error("invalid merging data: {0}")]
+    InvalidMergingData(&'static str),
 }
 
 impl IntoResponse for DecoderError {
@@ -99,7 +103,8 @@ impl DecoderError {
             DecoderError::IOError(_) |
             DecoderError::PayloadDecode |
             DecoderError::V2Unsupported |
-            DecoderError::UnsupportedCombination(_) => StatusCode::BAD_REQUEST,
+            DecoderError::UnsupportedCombination(_) |
+            DecoderError::InvalidMergingData(_) => StatusCode::BAD_REQUEST,
         }
     }
 }
@@ -569,10 +574,8 @@ impl SubmissionDecoder {
 
     #[timed]
     fn decode_merge(&mut self, body: &[u8]) -> Result<DecodedParts, DecoderError> {
-        // Gloas merging data comes with the merge builder's own step; until then
-        // these Fulu shapes would drop the block access list.
         if self.fork_name == ForkName::Gloas {
-            return Err(DecoderError::UnsupportedCombination("Gloas with merging data"));
+            return self.decode_merge_gloas(body);
         }
         let decoded = if self.with_adjustments {
             self._decode::<SignedBidSubmissionWithAdjustmentsAndMergingData>(body).map(|sub| {
@@ -609,6 +612,24 @@ impl SubmissionDecoder {
             Submission::Full(SignedBidSubmission::Fulu(submission)),
             merging_data.map(Into::into),
             bid_adjustment,
+        ))
+    }
+
+    /// A proposer's own block. Only `mergeable`: the append-only and adjustment
+    /// wrappers are Fulu shapes, with no room for the block access list.
+    fn decode_merge_gloas(&mut self, body: &[u8]) -> Result<DecodedParts, DecoderError> {
+        if self.with_adjustments || self.merge_type != MergeType::Mergeable {
+            return Err(DecoderError::UnsupportedCombination("Gloas with merging data"));
+        }
+        let wrapped: SignedBidSubmissionGloasWithMergingData = self._decode(body)?;
+        wrapped.check_proposer_merging_data().map_err(DecoderError::InvalidMergingData)?;
+        let bytes = ssz::Encode::as_ssz_bytes(&wrapped.submission).into();
+        let submission =
+            GloasBidSubmission::from_ssz_bytes(bytes).map_err(DecoderError::SszDecode)?;
+        Ok((
+            Submission::Full(SignedBidSubmission::Gloas(submission)),
+            Some(wrapped.merging_data.into()),
+            None,
         ))
     }
 
@@ -822,7 +843,7 @@ mod tests {
         DehydratedBidSubmissionFuluWithAdjustmentsAndMergingData,
         DehydratedBidSubmissionFuluWithMergingData, GloasBidTrace, MergeType, Order,
         SignedBidSubmissionGloas, SignedBidSubmissionWithAdjustmentsAndMergingData, TestRandom,
-        TestRandomSeed,
+        TestRandomSeed, TransactionOrder,
     };
     use ssz::Encode;
 
@@ -1133,7 +1154,8 @@ mod tests {
         );
     }
 
-    /// Both wire shapes below are Fulu's, with no room for a block access list.
+    /// Only the mergeable wrapper has a Gloas shape; the others are Fulu's, with no room for a
+    /// block access list.
     #[test]
     fn gloas_with_mergeable_data_is_refused() {
         let body = gloas_body();
@@ -1148,6 +1170,95 @@ mod tests {
             matches!(err, DecoderError::UnsupportedCombination(_)),
             "refused explicitly, not decoded into a shape that drops the list: {err}",
         );
+    }
+
+    /// Commit-Boost's body for a proposer's block (its `proposer-block.json`): Prysm's local Gloas
+    /// block for slot 7 signed by the delegate key with secret `[1; 32]`, tx 0 droppable
+    const CB_PROPOSER_BLOCK: &[u8] = include_bytes!("../../types/src/testdata/proposer-block.json");
+
+    fn cb_proposer_block() -> SignedBidSubmissionGloasWithMergingData {
+        serde_json::from_slice(CB_PROPOSER_BLOCK).expect("the fixture is a mergeable submission")
+    }
+
+    /// The bytes Commit-Boost posts decode with their merging data, and the delegate's signature
+    /// verifies under the builder domain of the devnet the fixture came from
+    #[test]
+    fn commit_boost_proposer_block_decodes_and_verifies() {
+        let params = gloas_merge_params(Encoding::Json, MergeType::Mergeable);
+        let (decoded, merging_data, _) = SubmissionDecoder::new(&params)
+            .decode(CB_PROPOSER_BLOCK, &mut Vec::new())
+            .expect("Commit-Boost's body decodes");
+        let Submission::Full(signed) = decoded else { panic!("not a full submission") };
+        assert_eq!(merging_data, Some(cb_proposer_block().merging_data.into()));
+
+        let mut spec = helix_types::ChainSpec::mainnet();
+        spec.genesis_fork_version = [0x10, 0x00, 0x00, 0x38];
+        signed
+            .verify_signature(spec.get_builder_application_domain())
+            .expect("signed as a builder");
+        let other = helix_types::ChainSpec::mainnet().get_builder_application_domain();
+        assert!(signed.verify_signature(other).is_err(), "the domain is the devnet's");
+    }
+
+    fn proposer_block() -> SignedBidSubmissionGloasWithMergingData {
+        let submission = cb_proposer_block().submission;
+        let merging_data = BlockMergingData {
+            allow_appending: false,
+            builder_address: submission.execution_payload.fee_recipient,
+            merge_orders: (0..submission.execution_payload.transactions.len())
+                .map(|index| Order::Tx(TransactionOrder { index, can_revert: true }))
+                .collect(),
+        };
+        SignedBidSubmissionGloasWithMergingData { submission, merging_data }
+    }
+
+    fn gloas_merge_params(encoding: Encoding, merge_type: MergeType) -> SubmissionDecoderParams {
+        SubmissionDecoderParams {
+            encoding,
+            merge_type,
+            with_mergeable_data: true,
+            ..SubmissionDecoderParams::plain(ForkName::Gloas)
+        }
+    }
+
+    #[test]
+    fn a_mergeable_gloas_block_keeps_its_access_list_and_merging_data() {
+        let block = proposer_block();
+        let plain = GloasBidSubmission::from_ssz_bytes(block.submission.as_ssz_bytes().into())
+            .expect("the fixture is a Gloas submission");
+        assert!(!plain.block_access_list().is_empty(), "the fixture carries an access list");
+
+        for encoding in [Encoding::Json, Encoding::Ssz] {
+            let params = gloas_merge_params(encoding, MergeType::Mergeable);
+            let (decoded, merging_data, adjustments) = SubmissionDecoder::new(&params)
+                .decode(&encode(encoding, &block), &mut Vec::new())
+                .unwrap_or_else(|e| panic!("{encoding:?}: {e}"));
+
+            let Submission::Full(SignedBidSubmission::Gloas(decoded)) = decoded else {
+                panic!("{encoding:?}: not a full Gloas submission");
+            };
+            assert_eq!(decoded.as_bytes(), plain.as_bytes(), "{encoding:?}");
+            assert_eq!(merging_data, Some(block.merging_data.clone().into()), "{encoding:?}");
+            assert!(adjustments.is_none(), "{encoding:?}");
+        }
+    }
+
+    #[test]
+    fn a_gloas_block_with_other_merging_shapes_is_refused() {
+        let mut block = proposer_block();
+        let params = gloas_merge_params(Encoding::Json, MergeType::AppendOnly);
+        let err = SubmissionDecoder::new(&params)
+            .decode(&encode(Encoding::Json, &block), &mut Vec::new())
+            .expect_err("append-only has no Gloas shape");
+        assert!(matches!(err, DecoderError::UnsupportedCombination(_)), "{err}");
+
+        block.merging_data.allow_appending = true;
+        let params = gloas_merge_params(Encoding::Json, MergeType::Mergeable);
+        let err = SubmissionDecoder::new(&params)
+            .decode(&encode(Encoding::Json, &block), &mut Vec::new())
+            .expect_err("a proposer block is never a base");
+        assert!(matches!(err, DecoderError::InvalidMergingData(_)), "{err}");
+        assert_eq!(err.http_status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

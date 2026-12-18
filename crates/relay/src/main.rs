@@ -260,9 +260,7 @@ async fn run(
             spine.spine.standalone_producer_for(TileName::from_str_truncate("ProposerApi"));
 
         let api_provider = Arc::new(DefaultApiProvider {});
-        // Proposers' own blocks from the preference data route, for the merging tile
-        let (contribution_tx, contribution_rx) = crossbeam_channel::bounded(64);
-        let proposer_api = ProposerApi::<ApiProd>::new(
+        let proposer_api = Arc::new(ProposerApi::<ApiProd>::new(
             local_cache.clone(),
             db_handle.clone(),
             gossiper,
@@ -283,14 +281,7 @@ async fn run(
             payload_answered,
             registrations_answered,
             proposer_registered,
-        );
-        let merging_on =
-            config.block_merging_config.is_enabled && config.block_merging_config.tcp.is_some();
-        let proposer_api = Arc::new(if merging_on {
-            proposer_api.with_merge_contributions(contribution_tx)
-        } else {
-            proposer_api
-        });
+        ));
 
         start_api_service::<ApiProd>(
             config.clone(),
@@ -422,8 +413,7 @@ async fn run(
                     merged_blocks.clone(),
                     chain_info.as_ref().clone(),
                     block_merging_enabled.clone(),
-                )
-                .with_contributions(contribution_rx);
+                );
                 attach_tile(merging_tile, spine, config.cores.tile(config.cores.block_merging));
             }
 

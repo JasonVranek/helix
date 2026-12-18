@@ -32,7 +32,7 @@ use crate::{
     auctioneer::{
         InternalBidSubmissionHeader, SubmissionData, SubmissionRef, send_submission_result,
     },
-    bid_decoder::SubmissionDataWithSpan,
+    bid_decoder::{SubmissionDataWithSpan, proposer_block::accept_proposer_block},
     housekeeper::SlotUpdate,
     spine::{
         HelixSpineProducers,
@@ -295,6 +295,7 @@ impl DecoderTile {
             merging_data,
             bid_adjustment_data,
             decoder_params,
+            proposer_block,
         ) = Self::try_handle_block_submission(
             cache,
             chain_info,
@@ -341,6 +342,7 @@ impl DecoderTile {
             trace,
             decoder_params,
             is_pessimistic: header.flags.pessimistic(),
+            proposer_block,
         };
 
         Ok((submission_data, tracing::Span::current()))
@@ -366,6 +368,7 @@ impl DecoderTile {
             Option<BlockMergingDataV2>,
             Option<BidAdjustmentData>,
             SubmissionDecoderParams,
+            bool,
         ),
         BuilderApiError,
     > {
@@ -427,9 +430,22 @@ impl DecoderTile {
             !header.api_key.is_empty() && cache.can_skip_sigverify(&header.api_key, &builder_pubkey)
         };
 
+        let mut proposer_block = false;
         match submission {
             Submission::Full(ref signed_bid_submission) => {
                 verify_and_validate(signed_bid_submission, skip_sigverify, chain_info)?;
+                // The decoder takes a Gloas block with merging data only in the mergeable
+                // wrapper, which only a proposer's delegate may send
+                if let (SignedBidSubmission::Gloas(gloas), Some(merging)) =
+                    (signed_bid_submission, &merging_data) &&
+                    decoder_params.merge_type == MergeType::Mergeable
+                {
+                    if !config.block_merging_config.is_enabled {
+                        return Err(BuilderApiError::ProposerBlock("block merging is off"));
+                    }
+                    accept_proposer_block(cache, gloas, merging, bid_slot)?;
+                    proposer_block = true;
+                }
             }
             Submission::Dehydrated { .. } => {
                 if !skip_sigverify {
@@ -456,6 +472,7 @@ impl DecoderTile {
             merging_data,
             bid_adjustment_data,
             decoder_params,
+            proposer_block,
         ))
     }
 

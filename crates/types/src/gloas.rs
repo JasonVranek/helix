@@ -625,11 +625,6 @@ pub(crate) fn payload_layout_ok(d: &[u8]) -> bool {
         transactions_layout_ok(&d[txs..withdrawals])
 }
 
-/// The transactions of an SSZ `List[Transaction, MAX_TRANSACTIONS_PER_PAYLOAD]`, if it is one
-pub fn transaction_list(txs: &[u8]) -> Option<Vec<&[u8]>> {
-    transactions_layout_ok(txs).then(|| transaction_slices(txs).collect())
-}
-
 fn transactions_layout_ok(txs: &[u8]) -> bool {
     if txs.is_empty() {
         return true;

@@ -2,7 +2,9 @@ use axum::{
     self,
     response::{IntoResponse, Response},
 };
-use helix_common::{beacon::BeaconClientError, local_cache::AuctioneerError};
+use helix_common::{
+    beacon::BeaconClientError, local_cache::AuctioneerError, proposer_delegation::DelegationError,
+};
 use helix_database::error::DatabaseError;
 use helix_types::{BlsPublicKeyBytes, SigError, Slot, SszError};
 use hyper::StatusCode;
@@ -168,8 +170,8 @@ pub enum ProposerApiError {
     #[error("bid unchanged")]
     BidUnchanged,
 
-    #[error("a block is already held for the proposer's slot")]
-    ProposerBlockHeld,
+    #[error(transparent)]
+    Delegation(#[from] DelegationError),
 }
 
 impl ProposerApiError {
@@ -251,7 +253,7 @@ impl ProposerApiError {
 
             ProposerApiError::ServiceUnavailableError => StatusCode::SERVICE_UNAVAILABLE,
 
-            ProposerApiError::ProposerBlockHeld => StatusCode::CONFLICT,
+            ProposerApiError::Delegation(_) => StatusCode::CONFLICT,
 
             ProposerApiError::PrimaryRequestFailed { status, .. } => *status,
 

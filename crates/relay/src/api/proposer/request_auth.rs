@@ -9,14 +9,71 @@
 //! auth is good at the one relay it names.
 
 use alloy_primitives::{B256, hex};
-use helix_types::{
-    BlsPublicKeyBytes, BuilderRequestAuth, G1Point, SigError, SignedBuilderRequestAuth, gloas,
+use base64::{Engine, engine::general_purpose::STANDARD};
+use helix_common::{
+    api::HEADER_REQUEST_AUTH, local_cache::LocalCache, proposer_delegation::MergePolicy,
 };
+use helix_types::{
+    BlsPublicKeyBytes, BuilderRequestAuth, G1Point, SigError, SignedBuilderRequestAuth, Slot, gloas,
+};
+use http::HeaderMap;
+use ssz::Decode;
 
 use super::error::ProposerApiError;
 
+/// Base64 of the largest valid ssz `SignedBuilderRequestAuth`: 112 fixed bytes and 4096 of data.
+pub(crate) const MAX_REQUEST_AUTH_HEADER_LEN: usize = (112 + 4096usize).div_ceil(3) * 4;
+
 /// `delegate=0x<pubkey>&signature=0x<signature>`, the last two params of a delegated auth
 const DELEGATION_LEN: usize = "delegate=0x".len() + 2 * 48 + "&signature=0x".len() + 2 * 96;
+
+/// The auth in `X-Request-Auth`, as standard padded base64 of its ssz: on a bid stream, whose
+/// GET has no body, and on a proposer block, whose body is the submission
+pub(crate) fn decode_request_auth(
+    headers: &HeaderMap,
+) -> Result<SignedBuilderRequestAuth, ProposerApiError> {
+    let auth = headers
+        .get(HEADER_REQUEST_AUTH)
+        .ok_or(ProposerApiError::InvalidRequestAuthHeader("is missing"))?;
+    if auth.len() > MAX_REQUEST_AUTH_HEADER_LEN {
+        return Err(ProposerApiError::InvalidRequestAuthHeader("is too long"));
+    }
+    let auth = STANDARD
+        .decode(auth.as_bytes())
+        .map_err(|_| ProposerApiError::InvalidRequestAuthHeader("is not base64"))?;
+    Ok(SignedBuilderRequestAuth::from_ssz_bytes(&auth)?)
+}
+
+/// Stores the delegation in the auth a sidecar sends with its proposer block, the one it sent
+/// with the slot's preferences, so the block finds its delegation when the preferences' copy was
+/// lost, as across a restart. A slot that has a delegation keeps it, unverified here: the fence
+/// checks the block against it.
+pub(crate) fn store_block_delegation(
+    cache: &LocalCache,
+    auth: &SignedBuilderRequestAuth,
+    accepted_data: &[String],
+    domain: B256,
+) -> Result<(), ProposerApiError> {
+    let slot = Slot::new(auth.message.slot);
+    let proposer = cache.proposer_pubkey(slot).ok_or(ProposerApiError::SlotTooNew)?;
+    if cache.proposer_delegations.get(slot.as_u64(), &proposer).is_some() {
+        return Ok(());
+    }
+    let (delegate, params) =
+        verify_request_auth(auth, accepted_data, domain, || cache.proposer_key(slot, &proposer))?;
+    let (Some(delegate), Some(policy)) = (delegate, merge_policy(params)) else {
+        return Err(ProposerApiError::InvalidDelegatedRequestAuth(
+            "a proposer block's auth is not delegated or names no merge policy",
+        ));
+    };
+    cache.proposer_delegations.store(slot.as_u64(), proposer, delegate, policy)?;
+    Ok(())
+}
+
+/// The policy an auth's `merge` param names, if any
+pub(super) fn merge_policy(params: &str) -> Option<MergePolicy> {
+    params.split('&').find_map(|pair| pair.strip_prefix("merge=")).and_then(MergePolicy::parse)
+}
 
 /// Verifies `auth`, delegated or plain. Returns the delegate key if it was delegated, and its
 /// params before any delegation, empty if there are none. The caller has checked its slot.
@@ -119,6 +176,7 @@ pub(super) fn verify_request_auth<'a>(
 
 #[cfg(test)]
 mod tests {
+    use helix_common::ProposerDuty;
     use helix_types::{BlsPublicKeyBytes, BlsSecretKey, ChainSpec, RequestAuthData};
     use tree_hash::TreeHash;
 
@@ -351,5 +409,53 @@ mod tests {
             verify(&plain(format!("relay-b.example.com?{PARAMS}"))),
             Err(ProposerApiError::RequestAuthDataMismatch)
         ));
+    }
+
+    // A proposer block's auth stores the delegation when the slot has none, as after a restart
+    // lost the one its preferences stored, and leaves a stored one alone
+    #[test]
+    fn a_proposer_blocks_auth_stores_a_lost_delegation() {
+        let proposer = pubkey(&PROPOSER_SECRET);
+        let scheduled = || {
+            let cache = LocalCache::new();
+            cache.update_proposer_schedule(vec![ProposerDuty {
+                pubkey: proposer,
+                validator_index: 0,
+                slot: Slot::new(SLOT),
+            }]);
+            cache
+        };
+        let accepted = [EXPECTED_DATA.to_owned()];
+        let store = |cache: &LocalCache, auth: &SignedBuilderRequestAuth| {
+            store_block_delegation(cache, auth, &accepted, hoodi_domain())
+        };
+        let (_, must) = delegated(&format!("{EXPECTED_DATA}?merge=must"), SLOT);
+
+        let cache = scheduled();
+        store(&cache, &must).unwrap();
+        let stored = cache.proposer_delegations.get(SLOT, &proposer).unwrap();
+        assert_eq!((stored.delegate, stored.policy), (pubkey(&DELEGATE_SECRET), MergePolicy::Must));
+
+        // Refused, and nothing stored: an auth with no merge policy, one that is not delegated,
+        // and one for a slot nobody is scheduled to propose
+        let (_, no_policy) = delegated(EXPECTED_DATA, SLOT);
+        let plain = sign(&PROPOSER_SECRET, format!("{EXPECTED_DATA}?merge=must").as_bytes(), SLOT);
+        for auth in [&no_policy, &plain] {
+            let cache = scheduled();
+            assert!(matches!(
+                store(&cache, auth),
+                Err(ProposerApiError::InvalidDelegatedRequestAuth(_))
+            ));
+            assert!(cache.proposer_delegations.get(SLOT, &proposer).is_none());
+        }
+        let (_, unscheduled) = delegated(&format!("{EXPECTED_DATA}?merge=must"), SLOT + 1);
+        assert!(matches!(store(&scheduled(), &unscheduled), Err(ProposerApiError::SlotTooNew)));
+
+        // A stored delegation is kept
+        let cache = scheduled();
+        cache.proposer_delegations.store(SLOT, proposer, proposer, MergePolicy::May).unwrap();
+        store(&cache, &must).unwrap();
+        let stored = cache.proposer_delegations.get(SLOT, &proposer).unwrap();
+        assert_eq!((stored.delegate, stored.policy), (proposer, MergePolicy::May));
     }
 }

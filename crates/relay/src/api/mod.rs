@@ -50,5 +50,7 @@ pub const HEADER_SEQUENCE: &str = "x-sequence";
 pub const HEADER_HYDRATE: &str = "x-hydrate";
 pub const HEADER_IS_MERGEABLE: &str = "x-mergeable";
 pub const HEADER_MERGE_TYPE: &str = "x-merge-type";
+/// A served bid's signed entries: standard base64 of their SSZ list
+pub const HEADER_BUILDER_ENTRIES: &str = "x-builder-entries";
 pub const HEADER_WITH_ADJUSTMENTS: &str = "x-with-adjustments";
 pub const HEADER_PESSIMISTIC: &str = "x-pessimistic";

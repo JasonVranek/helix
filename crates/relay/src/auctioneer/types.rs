@@ -286,6 +286,8 @@ pub struct SubmissionData {
     pub trace: SubmissionTrace,
     pub decoder_params: SubmissionDecoderParams,
     pub is_pessimistic: bool,
+    /// A proposer's own block, signed by its delegate: merged, never bid
+    pub proposer_block: bool,
 }
 
 impl Deref for SubmissionData {

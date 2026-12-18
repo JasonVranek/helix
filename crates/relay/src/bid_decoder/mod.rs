@@ -2,6 +2,7 @@ pub use tile::{DecoderTile, Lane};
 
 use crate::auctioneer::SubmissionData;
 
+mod proposer_block;
 mod tile;
 
 pub struct SubmissionDataWithSpan {

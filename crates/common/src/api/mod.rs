@@ -41,10 +41,6 @@ pub const PATH_GET_EXECUTION_PAYLOAD_BID: &str =
 pub const PATH_EXECUTION_PAYLOAD_BID_STREAM: &str =
     "/execution_payload_bid_stream/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey}";
 pub const PATH_SUBMIT_BUILDER_PREFERENCES: &str = "/builder_preferences/{proposer_pubkey}";
-/// A payload a param of the request auth commits to, keyed by the param
-pub const PATH_SUBMIT_PREFERENCE_DATA: &str = "/preference_data/{proposer_pubkey}/{key}";
-/// Marks an answer whose body carries entries keyed by param
-pub const HEADER_BUILDER_ENTRIES: &str = "X-Builder-Entries";
 pub const PATH_SUBMIT_SIGNED_BEACON_BLOCK: &str = "/beacon_blocks";
 
 pub const PATH_DATA_API: &str = "/relay/v1/data";

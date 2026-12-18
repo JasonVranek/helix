@@ -11,7 +11,7 @@ use ssz::{Decode, Encode};
 use ssz_derive::{Decode, Encode};
 
 use crate::{
-    Blob, BlsPublicKeyBytes, SignedBidSubmissionFulu, TestRandom,
+    Blob, BlsPublicKeyBytes, SignedBidSubmissionFulu, SignedBidSubmissionGloas, TestRandom,
     fields::{KzgCommitment, KzgProof},
 };
 
@@ -19,6 +19,57 @@ use crate::{
 pub struct SignedBidSubmissionWithMergingData {
     pub submission: SignedBidSubmissionFulu,
     pub merging_data: BlockMergingData,
+}
+
+/// MPBC's mergeable wrapper around a Gloas block, the shape a proposer's own block is sent in.
+/// Neither upstream nor the MPBC docs define a Gloas wrapper yet.
+#[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode)]
+pub struct SignedBidSubmissionGloasWithMergingData {
+    pub submission: SignedBidSubmissionGloas,
+    pub merging_data: BlockMergingData,
+}
+
+impl SignedBidSubmissionGloasWithMergingData {
+    /// A proposer block offers every tx in exactly one order, either a required `Tx` that may
+    /// revert or a droppable single-tx bundle. The v2 conversion drops or reshapes other orders
+    /// silently, which would change what `merge=must` requires.
+    pub fn check_proposer_merging_data(&self) -> Result<(), &'static str> {
+        let data = &self.merging_data;
+        let payload = &self.submission.execution_payload;
+        if data.allow_appending {
+            return Err("a proposer block cannot be a base for appending");
+        }
+        if data.builder_address != payload.fee_recipient {
+            return Err("builder_address is not the payload's fee recipient");
+        }
+        let num_txs = payload.transactions.len();
+        if num_txs > usize::from(u16::MAX) + 1 {
+            return Err("too many txs for the merging orders");
+        }
+        let mut covered = vec![false; num_txs];
+        for order in &data.merge_orders {
+            let index = match order {
+                Order::Tx(TransactionOrder { index, can_revert: true }) => *index,
+                Order::Bundle(b)
+                    if b.txs.len() == 1 &&
+                        b.reverting_txs.is_empty() &&
+                        b.dropping_txs.as_slice() == [0] =>
+                {
+                    b.txs[0]
+                }
+                _ => return Err("an order is neither a required tx nor a droppable single tx"),
+            };
+            match covered.get_mut(index) {
+                Some(seen) if !*seen => *seen = true,
+                Some(_) => return Err("a tx is in two orders"),
+                None => return Err("an order names a tx past the block"),
+            }
+        }
+        if covered.contains(&false) {
+            return Err("a tx is in no order");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Encode, Decode, PartialEq, Eq)]
@@ -445,6 +496,95 @@ mod tests {
     use ssz::{Decode, Encode};
 
     use super::*;
+
+    /// Commit-Boost's merge fixture: Prysm's local Gloas block for slot 7 (14 txs), signed by the
+    /// delegate key with secret `[1; 32]`
+    fn proposer_block() -> SignedBidSubmissionGloasWithMergingData {
+        let submission = serde_json::from_slice::<SignedBidSubmissionGloasWithMergingData>(
+            include_bytes!("testdata/proposer-block.json"),
+        )
+        .expect("the fixture is a mergeable Gloas submission")
+        .submission;
+        let merging_data = BlockMergingData {
+            allow_appending: false,
+            builder_address: submission.execution_payload.fee_recipient,
+            merge_orders: (0..submission.execution_payload.transactions.len())
+                .map(|index| Order::Tx(TransactionOrder { index, can_revert: true }))
+                .collect(),
+        };
+        SignedBidSubmissionGloasWithMergingData { submission, merging_data }
+    }
+
+    fn droppable(index: usize) -> Order {
+        Order::Bundle(BundleOrder {
+            txs: smallvec::smallvec![index],
+            reverting_txs: smallvec::smallvec![],
+            dropping_txs: smallvec::smallvec![0],
+        })
+    }
+
+    #[test]
+    fn proposer_merging_data_takes_required_and_droppable_txs_only() {
+        type Edit = fn(&mut BlockMergingData);
+        let cases: [(&str, Edit, Result<(), &str>); 10] = [
+            ("every tx required", |_| {}, Ok(())),
+            ("one tx droppable", |d| d.merge_orders[3] = droppable(3), Ok(())),
+            (
+                "appending",
+                |d| d.allow_appending = true,
+                Err("a proposer block cannot be a base for appending"),
+            ),
+            (
+                "another builder address",
+                |d| d.builder_address = Address::repeat_byte(1),
+                Err("builder_address is not the payload's fee recipient"),
+            ),
+            (
+                "a required tx that may not revert",
+                |d| d.merge_orders[0] = Order::Tx(TransactionOrder { index: 0, can_revert: false }),
+                Err("an order is neither a required tx nor a droppable single tx"),
+            ),
+            (
+                "a tx both reverting and droppable",
+                |d| {
+                    d.merge_orders[0] = Order::Bundle(BundleOrder {
+                        txs: smallvec::smallvec![0],
+                        reverting_txs: smallvec::smallvec![0],
+                        dropping_txs: smallvec::smallvec![0],
+                    })
+                },
+                Err("an order is neither a required tx nor a droppable single tx"),
+            ),
+            (
+                "a two-tx bundle",
+                |d| {
+                    d.merge_orders.truncate(13);
+                    d.merge_orders[12] = Order::Bundle(BundleOrder {
+                        txs: smallvec::smallvec![12, 13],
+                        reverting_txs: smallvec::smallvec![],
+                        dropping_txs: smallvec::smallvec![0, 1],
+                    });
+                },
+                Err("an order is neither a required tx nor a droppable single tx"),
+            ),
+            (
+                "a tx in two orders",
+                |d| d.merge_orders.push(droppable(5)),
+                Err("a tx is in two orders"),
+            ),
+            (
+                "a tx past the block",
+                |d| d.merge_orders.push(droppable(14)),
+                Err("an order names a tx past the block"),
+            ),
+            ("a tx in no order", |d| drop(d.merge_orders.pop()), Err("a tx is in no order")),
+        ];
+        for (name, edit, expected) in cases {
+            let mut block = proposer_block();
+            edit(&mut block.merging_data);
+            assert_eq!(block.check_proposer_merging_data(), expected, "{name}");
+        }
+    }
 
     #[test]
     fn order_ssz_round_trip_tx() {

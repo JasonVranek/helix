@@ -7,7 +7,7 @@ use axum::{
 use flux::timing::{IngestionTime, Nanos};
 use flux_utils::ArrayStr;
 use helix_common::{
-    self, RequestTimings, SubmissionTrace, api_provider::ApiProvider,
+    self, RequestTimings, SubmissionTrace, api::HEADER_REQUEST_AUTH, api_provider::ApiProvider,
     metrics::SUB_CLIENT_TO_SERVER_LATENCY, utils::extract_request_id,
 };
 use helix_types::BlsPublicKeyBytes;
@@ -17,7 +17,11 @@ use tracing::trace;
 
 use super::api::BuilderApi;
 use crate::{
-    api::{Api, FutureBidSubmissionResult, builder::error::BuilderApiError},
+    api::{
+        Api, FutureBidSubmissionResult,
+        builder::error::BuilderApiError,
+        proposer::request_auth::{decode_request_auth, store_block_delegation},
+    },
     auctioneer::{InternalBidSubmissionHeader, SubmissionRef},
     spine::messages::NewBidSubmission,
 };
@@ -54,6 +58,20 @@ impl<A: Api> BuilderApi<A> {
             .unwrap_or_default();
 
         observe_client_to_server_latency(&headers, trace.receive_ns.0);
+
+        // A sidecar sends its proposer block with the auth it sent with the slot's preferences
+        if headers.contains_key(HEADER_REQUEST_AUTH) &&
+            let Err(err) = decode_request_auth(&headers).and_then(|auth| {
+                store_block_delegation(
+                    &api.local_cache,
+                    &auth,
+                    &api.relay_config.request_auth_data,
+                    api.request_auth_domain,
+                )
+            })
+        {
+            return err.into_response();
+        }
 
         let header = InternalBidSubmissionHeader::from_http_headers(id, headers);
 

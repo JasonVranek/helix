@@ -28,17 +28,25 @@ use crate::{
 };
 
 /// Reads the network's spec and genesis from the beacon node, so the builder
-/// domain is never a hardcoded per-network constant.
+/// domain is never a hardcoded per-network constant. The beacon node can start
+/// after this one, so the read is retried until it answers; the node keeps
+/// serving meanwhile.
 pub async fn signing_context(beacon_url: &str) -> eyre::Result<RelaySigningContext> {
     let url = beacon_url
         .parse()
         .map_err(|e| eyre::eyre!("building config: beacon_url is not a URL: {e}"))?;
-    let chain_info =
-        helix_common::beacon::BeaconClient::new(helix_common::config::BeaconClientConfig { url })
-            .get_chain_info()
-            .await
-            .map_err(|e| eyre::eyre!("cannot read the chain spec from the beacon node: {e:?}"))?;
-    Ok(RelaySigningContext::new(BuildingKeys::load()?.bls, Arc::new(chain_info)))
+    let bls = BuildingKeys::load()?.bls;
+    let beacon =
+        helix_common::beacon::BeaconClient::new(helix_common::config::BeaconClientConfig { url });
+    loop {
+        match beacon.get_chain_info().await {
+            Ok(chain_info) => return Ok(RelaySigningContext::new(bls, Arc::new(chain_info))),
+            Err(err) => {
+                warn!(?err, "cannot read the chain spec from the beacon node, retrying");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
 }
 
 /// Builds and submits a block for every slot the watcher publishes.

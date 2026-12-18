@@ -139,7 +139,6 @@ pub fn build_router<A: Api>(
             Route::GetExecutionPayloadBid => post(ProposerApi::<A>::get_execution_payload_bid),
             Route::ExecutionPayloadBidStream => get(ProposerApi::<A>::execution_payload_bid_stream),
             Route::SubmitBuilderPreferences => post(ProposerApi::<A>::submit_builder_preferences),
-            Route::SubmitPreferenceData => post(ProposerApi::<A>::submit_preference_data),
             Route::SubmitSignedBeaconBlock => post(ProposerApi::<A>::submit_signed_beacon_block),
             Route::ProposerPayloadDelivered => {
                 get(DataApi::<A::ApiProvider>::proposer_payload_delivered)

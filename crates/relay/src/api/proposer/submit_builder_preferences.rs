@@ -10,7 +10,10 @@ use hyper::StatusCode;
 use ssz::Decode;
 use tracing::{info, warn};
 
-use super::{ProposerApi, request_auth::verify_request_auth};
+use super::{
+    ProposerApi,
+    request_auth::{merge_policy, verify_request_auth},
+};
 use crate::api::{Api, proposer::error::ProposerApiError};
 
 /// Admits a preference only for a Gloas slot whose scheduled proposer is `proposer_pubkey`.
@@ -81,6 +84,16 @@ impl<A: Api> ProposerApi<A> {
             max_execution_payment = request.preferences.max_execution_payment,
             "validated submitBuilderPreferences request"
         );
+
+        // Stored before the 202, so a block the delegate sends after it finds its delegation
+        if let (Some(delegate), Some(policy)) = (delegate, merge_policy(auth_params)) {
+            proposer_api.local_cache.proposer_delegations.store(
+                auth_slot,
+                params.proposer_pubkey,
+                delegate,
+                policy,
+            )?;
+        }
 
         let Ok(rx) = proposer_api.auctioneer_handle.submit_builder_preferences(
             params.proposer_pubkey,

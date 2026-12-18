@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use alloy_primitives::B256;
 use axum::{Extension, http::StatusCode, response::IntoResponse};
 use crossbeam_channel::Sender;
 use flux::spine::StandaloneDCacheProducer;
@@ -29,6 +30,8 @@ pub struct BuilderApi<A: Api> {
     pub future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
     pub web_socket_connections: Sender<(RawWebSocket, TopBidPrecision)>,
     pub operator_api: Option<Arc<OperatorPubSub>>,
+    /// Verifies the auth a sidecar sends with its proposer block
+    pub request_auth_domain: B256,
 }
 
 impl<A: Api> BuilderApi<A> {
@@ -44,6 +47,7 @@ impl<A: Api> BuilderApi<A> {
         future_results: Arc<SharedVector<FutureBidSubmissionResult>>,
         web_socket_connections: Sender<(RawWebSocket, TopBidPrecision)>,
         operator_api: Option<Arc<OperatorPubSub>>,
+        request_auth_domain: B256,
     ) -> Self {
         Self {
             local_cache,
@@ -57,6 +61,7 @@ impl<A: Api> BuilderApi<A> {
             future_results,
             web_socket_connections,
             operator_api,
+            request_auth_domain,
         }
     }
 

@@ -3,7 +3,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use alloy_primitives::{B256, U256};
+use alloy_primitives::{Address, B256, U256};
 use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -28,6 +28,7 @@ use crate::{
     },
     api_provider::ApiProvider,
     metrics::CACHE_SIZE,
+    proposer_delegation::ProposerDelegations,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -157,6 +158,7 @@ pub struct LocalCache {
     pub adjustments_failsafe_trigger: Arc<AtomicBool>,
     /// builder -> (slot, version)
     pub submission_versions: Arc<FxDashMap<BlsPublicKeyBytes, (u64, SubmissionVersion)>>,
+    pub proposer_delegations: ProposerDelegations,
 }
 
 impl LocalCache {
@@ -213,6 +215,7 @@ impl LocalCache {
                 200,
                 Default::default(),
             )),
+            proposer_delegations: Default::default(),
         }
     }
 
@@ -447,6 +450,16 @@ impl LocalCache {
 
     pub fn get_proposer_duties(&self) -> Vec<BuilderGetValidatorsResponseEntry> {
         self.proposer_duties.read().clone()
+    }
+
+    /// The fee recipient the duty feed carries for `pubkey` at `slot`. In Gloas the feed has the
+    /// slot only once the proposer's preferences were gossiped.
+    pub fn fee_recipient(&self, slot: Slot, pubkey: &BlsPublicKeyBytes) -> Option<Address> {
+        self.proposer_duties.read().iter().find_map(|duty| {
+            let registration = &duty.entry.registration.message;
+            (duty.slot == slot && registration.pubkey == *pubkey)
+                .then_some(registration.fee_recipient)
+        })
     }
 
     pub fn update_proposer_schedule(&self, duties: Vec<ProposerDuty>) {

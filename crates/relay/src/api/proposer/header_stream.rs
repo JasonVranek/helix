@@ -42,6 +42,9 @@ use crate::{
 /// `SignedExecutionPayloadBid` on the Gloas bid stream.
 pub(super) const FRAME_HEADER_LEN: usize = 2;
 pub(super) const FRAME_KIND_BID: u8 = 1;
+/// On the Gloas bid stream only: `[kind][fork][ssz BidEntries]`, the signed entries of the bid
+/// frame that follows, as `x-builder-entries` carries them over HTTP
+pub(super) const FRAME_KIND_ENTRIES: u8 = 2;
 
 impl<A: Api> ProposerApi<A> {
     #[tracing::instrument(skip_all, err(level = tracing::Level::TRACE), fields(id =% extract_request_id(&headers), slot = params.slot, parent_hash =? params.parent_hash))]
